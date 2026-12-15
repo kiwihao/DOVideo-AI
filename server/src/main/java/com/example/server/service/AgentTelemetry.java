@@ -144,6 +144,24 @@ public class AgentTelemetry {
 
     public record BudgetUsage(long estimatedTokens, double estimatedCost) { }
 
+    ModelUsage currentModelUsage() {
+        String traceId = currentTrace.get();
+        TraceData trace = traceId == null ? null : traces.get(traceId);
+        if (trace == null) return new ModelUsage(0, 0, 0, 0, 0);
+        return new ModelUsage(trace.counterValue("modelCalls") + trace.counterValue("modelCallFailures"),
+                trace.counterValue("modelCallFailures"), trace.counterValue("inputTokensEstimated"),
+                trace.counterValue("outputTokensEstimated"), trace.estimatedCost.sum());
+    }
+
+    record ModelUsage(long calls, long failedCalls, long inputTokensEstimated,
+                      long outputTokensEstimated, double estimatedCost) {
+        ModelUsage plus(ModelUsage other) {
+            return new ModelUsage(calls + other.calls, failedCalls + other.failedCalls,
+                    inputTokensEstimated + other.inputTokensEstimated,
+                    outputTokensEstimated + other.outputTokensEstimated, estimatedCost + other.estimatedCost);
+        }
+    }
+
     public Map<String, Object> latest(Long taskId, String goal) {
         return latest(taskId, goal, AnalysisMode.GENERAL);
     }

@@ -3,7 +3,12 @@ package com.example.server.service;
 import com.example.server.dto.AnalysisMode;
 import com.example.server.dto.RubricEvaluationResult;
 import com.example.server.service.AgentTelemetry.ModelUsage;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -20,7 +25,8 @@ record OfflineEvaluationReport(
     record CaseResult(String name, AnalysisMode mode, Status status, String failureType,
                       Map<String, Object> metrics, Stage generation, Stage judge, RubricEvaluationResult rubric) { }
 
-    record Calibration(String name, boolean expectedPass, boolean expectedCriticalError,
+    @JsonIgnoreProperties("expectedCriticalError") // 允许读取旧版基线报告
+    record Calibration(String name, boolean expectedPass, List<String> expectedCriticalErrors,
                        Boolean matched, CaseResult result) { }
 
     record Summary(int total, int scored, int passed, int skipped, int generationFailures, int judgeFailures,
@@ -54,9 +60,26 @@ record OfflineEvaluationReport(
                 .reduce(new ModelUsage(0, 0, 0, 0, 0), ModelUsage::plus);
     }
 
-    static Comparison compare(OfflineEvaluationReport baseline, String datasetHash, String judgeModel,
+    record DatasetHashes(String canonical, String legacyCrlf) {
+        static DatasetHashes from(byte[] dataset) throws NoSuchAlgorithmException {
+            String lf = new String(dataset, StandardCharsets.UTF_8).replace("\r\n", "\n").replace('\r', '\n');
+            // 新报告只写 LF 哈希。旧版 Windows 报告可能使用同一份数据的 CRLF 哈希。
+            return new DatasetHashes(sha256(lf), sha256(lf.replace("\n", "\r\n")));
+        }
+
+        private static String sha256(String text) throws NoSuchAlgorithmException {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(StandardCharsets.UTF_8)));
+        }
+
+        boolean matches(String hash) {
+            return canonical.equals(hash) || legacyCrlf.equals(hash);
+        }
+    }
+
+    static Comparison compare(OfflineEvaluationReport baseline, DatasetHashes hashes, String judgeModel,
                               Summary current) {
-        if (baseline == null || !datasetHash.equals(baseline.datasetHash())
+        if (baseline == null || !hashes.matches(baseline.datasetHash())
                 || !RubricEvaluationService.VERSION.equals(baseline.rubricVersion())
                 || !judgeModel.equals(baseline.judgeModel()) || current.scored() == 0
                 || current.scored() != current.total() || current.scored() != baseline.summary().scored()

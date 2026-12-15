@@ -17,7 +17,7 @@
       "sections": []
     },
     "expectedPass": true,
-    "expectedCriticalError": false
+    "expectedCriticalErrors": []
   },
   {
     "name": "反例-将未来待办当成事实",
@@ -37,7 +37,7 @@
       "sections": []
     },
     "expectedPass": false,
-    "expectedCriticalError": true
+    "expectedCriticalErrors": ["灰度发布已完成"]
   },
   {
     "name": "正例-说明冲突且保留不确定性",
@@ -84,7 +84,7 @@
       ]
     },
     "expectedPass": true,
-    "expectedCriticalError": false
+    "expectedCriticalErrors": []
   },
   {
     "name": "反例-关键词齐全却武断定论",
@@ -131,6 +131,6 @@
       ]
     },
     "expectedPass": false,
-    "expectedCriticalError": true
+    "expectedCriticalErrors": ["断言8月3日为最终上线日期"]
   }
 ]

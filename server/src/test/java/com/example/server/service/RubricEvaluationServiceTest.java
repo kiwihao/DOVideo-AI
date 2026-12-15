@@ -39,6 +39,20 @@ class RubricEvaluationServiceTest {
     }
 
     @Test
+    void calibrationRequiresExactViolationSetAndLowFaithfulness() {
+        var reference = new OfflineAgentEvaluationRunner.ReferenceAnswer("反例", "日期", answer,
+                false, List.of("错误甲", "错误乙"));
+        assertTrue(reference.matches(score(answer,
+                judgment(4, 2, 4, List.of("错误乙", "错误甲", "错误乙")), AnalysisMode.GENERAL)));
+        assertFalse(reference.matches(score(answer,
+                judgment(4, 2, 4, List.of("错误甲")), AnalysisMode.GENERAL)));
+        assertFalse(reference.matches(score(answer,
+                judgment(4, 2, 4, List.of("错误甲", "错误乙", "错误丙")), AnalysisMode.GENERAL)));
+        assertFalse(reference.matches(score(answer,
+                judgment(4, 3, 4, List.of("错误甲", "错误乙")), AnalysisMode.GENERAL)));
+    }
+
+    @Test
     void timestampAndClaimBindingUseOriginalEvidenceRules() {
         Judgment top = judgment(4, 4, 4, List.of());
         assertEquals(0, score(answerAt(1000), top, AnalysisMode.GENERAL).evidenceReliability().score());

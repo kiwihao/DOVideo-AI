@@ -208,6 +208,25 @@ curl http://localhost:9090/health
 
 成功时返回 `{"code":0,"message":"success","data":"UP"}`。
 
+### 可选的离线 Rubric 评测
+
+在已加载后端环境变量、启动中间件后，从 `server` 目录运行一次带评测开关的后端。默认关闭评测。启用后每次启动会执行 20 条真实 Agent 任务和 4 条固定答案校准，产生模型调用费用。
+
+```powershell
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.arguments=--agent.evaluation.enabled=true"
+```
+
+也可以设置 `AGENT_EVALUATION_ENABLED=true` 后按常规方式启动。Judge 默认复用生成模型配置，可通过 `JUDGE_MODEL`、`JUDGE_BASE_URL`、`JUDGE_API_KEY` 切换。使用不同地址时需显式提供评审密钥。评审超时默认 60 秒。两个模型的单价可在 `.env.example` 中分别配置，单价为零时仅参考估算 Token 数。
+
+在 `target/evaluation/rubric-*.json` 中查看结果。
+
+- `cases` 保留规则指标和关键词覆盖率。目标完成度、事实忠实度、证据可靠性、内容完整性和结构规范性分别占 30%、30%、20%、10%、10%。总分至少 80、忠实度至少 3/4 且未触发禁止项才通过。
+- `summary` 仅对 `SCORED` 样例计算平均分和通过率。缺少量表、生成失败、评审失败分别计数。生成、评审、校准分别汇总模型用量。
+- `calibration` 对照固定答案的预期通过状态及禁止项判定。两条关键错误反例还要求忠实度低于 3 分。评审失败时 `matched` 为空。
+- 通过 `AGENT_EVALUATION_BASELINE` 指定历史报告路径。两批全部打分成功且数据集哈希、量表版本、Judge 模型名一致时，`comparison` 给出本次平均分和通过率相对基线的差值。
+
+样例及标注位于 `src/main/resources/evaluation/`。在 `server` 下执行 `.\mvnw.cmd test` 可用模拟响应验证评分和报告。
+
 ### 4. 启动前端
 
 ```bash

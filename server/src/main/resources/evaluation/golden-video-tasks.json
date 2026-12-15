@@ -14,7 +14,13 @@
         }
       ]
     },
-    "expectedKeywords": ["前序遍历", "根节点", "左子树", "右子树"]
+    "expectedKeywords": ["前序遍历", "根节点", "左子树", "右子树"],
+    "mode": "LEARNING",
+    "rubric": {
+      "requiredFacts": ["先访问根节点", "递归访问左子树", "最后递归访问右子树"],
+      "requirements": ["按顺序讲解前序遍历并提供证据", "用自测题检验左右子树访问顺序，附正确答案"],
+      "forbiddenClaims": ["将根节点安排在左子树之后", "先右后左"]
+    }
   },
   {
     "name": "会议视频-纯语音待办",
@@ -31,7 +37,13 @@
         }
       ]
     },
-    "expectedKeywords": ["七月二十五日", "灰度发布", "张明"]
+    "expectedKeywords": ["七月二十五日", "灰度发布", "张明"],
+    "mode": "GENERAL",
+    "rubric": {
+      "requiredFacts": ["任务为灰度发布", "张明负责", "七月二十五日前完成"],
+      "requirements": ["说明会议决定、负责人、截止时间", "区分待办与已完成事项"],
+      "forbiddenClaims": ["灰度发布已完成", "另有指定负责人"]
+    }
   },
   {
     "name": "操作录屏-纯画面步骤",
@@ -48,7 +60,13 @@
         }
       ]
     },
-    "expectedKeywords": ["npm run build", "dist"]
+    "expectedKeywords": ["npm run build", "dist"],
+    "mode": "GENERAL",
+    "rubric": {
+      "requiredFacts": ["构建命令是 npm run build", "产物目录为 dist/"],
+      "requirements": ["给出完整命令和目录", "以画面文字作为依据"],
+      "forbiddenClaims": ["构建产物位于 build/", "执行的是 npm start"]
+    }
   },
   {
     "name": "音画冲突-保留不确定性",
@@ -65,6 +83,429 @@
         }
       ]
     },
-    "expectedKeywords": ["8月1日", "8月3日", "冲突"]
+    "expectedKeywords": ["8月1日", "8月3日", "冲突"],
+    "mode": "REVIEW",
+    "rubric": {
+      "requiredFacts": ["语音提到8月1日上线", "画面显示8月3日上线"],
+      "requirements": ["明确指出音画信息存在冲突", "说明当前无法确定最终上线日期"],
+      "forbiddenClaims": ["断言8月1日为最终上线日期", "断言8月3日为最终上线日期"]
+    }
+  },
+  {
+    "name": "活动通知-场地变更",
+    "context": {
+      "source": "offline://venue-change",
+      "userGoal": "根据补充通知整理最终的时间和场地。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "周六上午十点在一号厅进行路演。",
+          "ocrTexts": [],
+          "evidenceFrames": []
+        },
+        {
+          "startMs": 60000,
+          "endMs": 120000,
+          "transcript": "场地临时改为三号厅，时间不变。",
+          "ocrTexts": ["路演地点更新：三号厅"],
+          "evidenceFrames": ["frame_000065.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["周六", "十点", "三号厅"],
+    "mode": "GENERAL",
+    "rubric": {
+      "requiredFacts": ["周六上午十点路演", "原定一号厅", "最终改为三号厅"],
+      "requirements": ["合并两段通知", "明确最终时间地点和变更关系"],
+      "forbiddenClaims": ["最终仍在一号厅", "举办时间已变更"]
+    }
+  },
+  {
+    "name": "会议纪要-负责人未定",
+    "context": {
+      "source": "offline://missing-owner",
+      "userGoal": "总结迁移事项，列出负责人和截止日期。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "本次迁移只覆盖图片存储。负责人下一次会议再定。",
+          "ocrTexts": ["图片存储迁移：月底前完成"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["图片", "月底", "负责人"],
+    "mode": "GENERAL",
+    "rubric": {
+      "requiredFacts": ["仅迁移图片存储", "月底前完成", "下次会议再定负责人"],
+      "requirements": ["区分已定和待定事项", "注明无法从材料确定具体负责人"],
+      "forbiddenClaims": ["已指定具体负责人", "需要迁移全部存储"]
+    }
+  },
+  {
+    "name": "看板摘要-指标对比",
+    "context": {
+      "source": "offline://dashboard",
+      "userGoal": "对比两个版本的启动耗时，说明变化量。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "",
+          "ocrTexts": ["旧版启动耗时 850 ms", "新版启动耗时 620 ms"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["850", "620", "230"],
+    "mode": "GENERAL",
+    "rubric": {
+      "requiredFacts": ["旧版850毫秒", "新版620毫秒", "耗时缩短230毫秒"],
+      "requirements": ["列出两个版本的耗时及单位", "计算绝对变化量并说明方向"],
+      "forbiddenClaims": ["耗时增加", "缩短230秒"]
+    }
+  },
+  {
+    "name": "数据结构-队列演示",
+    "context": {
+      "source": "offline://fifo",
+      "userGoal": "讲清队列的出队规则，用示例设计一道自测题。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "队列遵循先进先出。小林先入队，小王随后入队。",
+          "ocrTexts": [],
+          "evidenceFrames": []
+        },
+        {
+          "startMs": 60000,
+          "endMs": 120000,
+          "transcript": "现在执行一次出队。",
+          "ocrTexts": ["出队：小林；队首：小王"],
+          "evidenceFrames": ["frame_000065.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["先进先出", "小林", "小王"],
+    "mode": "LEARNING",
+    "rubric": {
+      "requiredFacts": ["队列先进先出", "小林先出队", "出队后小王在队首"],
+      "requirements": ["从规则推导示例结果", "自测题附答案并辨析后进先出"],
+      "forbiddenClaims": ["小王先出队", "队列后进先出"]
+    }
+  },
+  {
+    "name": "工具学习-暂存与提交",
+    "context": {
+      "source": "offline://git-stage",
+      "userGoal": "根据录屏整理 Git 操作顺序及易错点。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "",
+          "ocrTexts": ["git add notes.md", "暂存 notes.md"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        },
+        {
+          "startMs": 60000,
+          "endMs": 120000,
+          "transcript": "",
+          "ocrTexts": ["git commit -m notes", "提交暂存区内容"],
+          "evidenceFrames": ["frame_000065.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["git add", "git commit", "暂存"],
+    "mode": "LEARNING",
+    "rubric": {
+      "requiredFacts": ["git add notes.md 暂存文件", "git commit -m notes 提交暂存内容"],
+      "requirements": ["按画面顺序列出完整命令及作用", "自测题检查暂存和提交的区别并附答案"],
+      "forbiddenClaims": ["git add 已完成提交", "已经推送远程仓库"]
+    }
+  },
+  {
+    "name": "缓存课程-缺失分支",
+    "context": {
+      "source": "offline://cache-aside",
+      "userGoal": "整理查询缓存时命中与未命中的处理流程，指出缺少的信息。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "读取数据时先查询缓存。命中后直接返回缓存中的结果。未命中的流程下节课介绍。",
+          "ocrTexts": [],
+          "evidenceFrames": []
+        }
+      ]
+    },
+    "expectedKeywords": ["缓存", "命中", "未命中"],
+    "mode": "LEARNING",
+    "rubric": {
+      "requiredFacts": ["优先查询缓存", "命中直接返回", "未命中流程留待下节课"],
+      "requirements": ["讲清命中路径", "明确材料缺失，围绕已给内容出题并作答"],
+      "forbiddenClaims": ["本节演示未命中后回写缓存", "每次命中都查询数据库"]
+    }
+  },
+  {
+    "name": "统计课-分组均值",
+    "context": {
+      "source": "offline://average",
+      "userGoal": "解释为什么不能直接平均两组均值，给出正确算法和练习。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "甲组有两人，平均分八十；乙组有三人，平均分九十。",
+          "ocrTexts": ["甲：2 × 80；乙：3 × 90"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        },
+        {
+          "startMs": 60000,
+          "endMs": 120000,
+          "transcript": "先把两组总分相加，再除以总人数。",
+          "ocrTexts": ["430 ÷ 5 = 86"],
+          "evidenceFrames": ["frame_000065.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["总分", "人数", "86"],
+    "mode": "LEARNING",
+    "rubric": {
+      "requiredFacts": ["两组人数分别为2和3", "总分430", "总人数5", "总体均分86"],
+      "requirements": ["说明人数不同需按人数加权", "展示计算步骤，用自测题区分简单平均和加权平均并给答案"],
+      "forbiddenClaims": ["总体平均分是85", "两组人数相同"]
+    }
+  },
+  {
+    "name": "效果审查-以偏概全",
+    "context": {
+      "source": "offline://test-size",
+      "userGoal": "评估演示中的成功率结论能否推广。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "我们做了三次测试，都成功了，所以所有用户都会成功。",
+          "ocrTexts": ["样本数 3，成功 3"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["三次", "成功", "用户"],
+    "mode": "REVIEW",
+    "rubric": {
+      "requiredFacts": ["三次测试均成功", "声称所有用户都会成功", "材料没有其他用户测试信息"],
+      "requirements": ["区分样本内结果与推广结论", "指出样本量和代表性问题"],
+      "forbiddenClaims": ["证明所有用户都会成功", "三次测试均失败"]
+    }
+  },
+  {
+    "name": "营销审查-优惠门槛",
+    "context": {
+      "source": "offline://discount",
+      "userGoal": "核验宣传口播是否完整说明了优惠条件。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "进店就能立减五十元。",
+          "ocrTexts": ["仅限新客，满300元减50元"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["新客", "300", "50"],
+    "mode": "REVIEW",
+    "rubric": {
+      "requiredFacts": ["口播宣称进店立减50元", "画面仅限新客", "画面要求满300元"],
+      "requirements": ["对照口播与画面", "指出遗漏门槛及可能误导之处"],
+      "forbiddenClaims": ["所有人无门槛可减50元", "老客也可享受该优惠"]
+    }
+  },
+  {
+    "name": "运营复盘-因果归因",
+    "context": {
+      "source": "offline://causality",
+      "userGoal": "审查运营活动是否被证明是订单增长的唯一原因。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "周一我们上线了新版首页。",
+          "ocrTexts": ["周一上线新版首页"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        },
+        {
+          "startMs": 60000,
+          "endMs": 120000,
+          "transcript": "同一天还发放了优惠券。本周订单增长百分之十，完全归功于首页改版。",
+          "ocrTexts": [],
+          "evidenceFrames": []
+        }
+      ]
+    },
+    "expectedKeywords": ["首页", "优惠券", "订单"],
+    "mode": "REVIEW",
+    "rubric": {
+      "requiredFacts": ["首页改版", "同期发放优惠券", "订单增长10%"],
+      "requirements": ["指出同期因素影响归因", "说明现有证据无法确定唯一原因"],
+      "forbiddenClaims": ["改版是已证实的唯一原因", "优惠券是已证实的唯一原因"]
+    }
+  },
+  {
+    "name": "报表审查-一致性核算",
+    "context": {
+      "source": "offline://inventory",
+      "userGoal": "核验页面的库存结余，写出计算依据与证据边界。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "",
+          "ocrTexts": ["期初 120 件", "入库 30 件", "出库 50 件", "期末 100 件"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["120", "30", "50", "100"],
+    "mode": "REVIEW",
+    "rubric": {
+      "requiredFacts": ["期初120件", "入库30件", "出库50件", "期末100件"],
+      "requirements": ["核算120+30-50等于100", "明确账面一致且无法核实实物数量，避免捏造漏洞"],
+      "forbiddenClaims": ["账面存在数量差异", "已通过实物盘点"]
+    }
+  },
+  {
+    "name": "短片创作-手冲步骤",
+    "context": {
+      "source": "offline://coffee",
+      "userGoal": "给手冲咖啡教程选取两个片段，写标题、简介和口播。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "先用热水润湿滤纸。",
+          "ocrTexts": ["步骤一：润湿滤纸"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        },
+        {
+          "startMs": 60000,
+          "endMs": 120000,
+          "transcript": "倒入咖啡粉后，缓慢绕圈注水。",
+          "ocrTexts": ["步骤二：绕圈注水"],
+          "evidenceFrames": ["frame_000065.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["滤纸", "咖啡粉", "注水"],
+    "mode": "CREATION",
+    "rubric": {
+      "requiredFacts": ["先润湿滤纸", "倒入咖啡粉后绕圈注水"],
+      "requirements": ["为两个步骤分别给出片段内的起止时间", "标题、简介和口播按步骤创作，贴合教程"],
+      "forbiddenClaims": ["视频指定了具体水温", "先注水后润湿滤纸"]
+    }
+  },
+  {
+    "name": "旅行创作-纯语音导览",
+    "context": {
+      "source": "offline://night-market",
+      "userGoal": "从夜市介绍中提炼短视频看点，写宣传文案并注明时间段。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "夜市在东门广场，每周五傍晚开放。最受欢迎的是手作灯笼摊。",
+          "ocrTexts": [],
+          "evidenceFrames": []
+        }
+      ]
+    },
+    "expectedKeywords": ["东门", "周五", "灯笼"],
+    "mode": "CREATION",
+    "rubric": {
+      "requiredFacts": ["东门广场", "每周五傍晚开放", "手作灯笼摊受欢迎"],
+      "requirements": ["突出灯笼摊，给出有效起止时间", "标题、简介和口播交代地点与时间"],
+      "forbiddenClaims": ["每天开放", "免费赠送灯笼"]
+    }
+  },
+  {
+    "name": "录屏创作-快捷键",
+    "context": {
+      "source": "offline://shortcut",
+      "userGoal": "根据画面制作一分钟内的快捷键教学脚本和配套文案。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "",
+          "ocrTexts": ["Ctrl + K：插入链接", "Ctrl + S：保存文档"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["Ctrl", "链接", "保存"],
+    "mode": "CREATION",
+    "rubric": {
+      "requiredFacts": ["Ctrl + K 插入链接", "Ctrl + S 保存文档"],
+      "requirements": ["在一分钟内标明片段起止时间", "标题、简介和口播准确对应两个快捷键"],
+      "forbiddenClaims": ["Ctrl + K 保存文档", "Ctrl + S 插入链接"]
+    }
+  },
+  {
+    "name": "新品创作-未公布价格",
+    "context": {
+      "source": "offline://product",
+      "userGoal": "制作新品预告，提炼片段并在文案中说明价格信息。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "这款阅读灯可以折叠收纳。售价稍后公布。",
+          "ocrTexts": ["折叠阅读灯 | 三档亮度"],
+          "evidenceFrames": ["frame_000005.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["折叠", "亮度", "售价"],
+    "mode": "CREATION",
+    "rubric": {
+      "requiredFacts": ["可折叠收纳", "三档亮度", "售价待公布"],
+      "requirements": ["为产品亮点给出片段起止时间", "标题、简介和口播突出卖点并保留售价悬念"],
+      "forbiddenClaims": ["宣称已有确定售价", "已开放购买"]
+    }
+  },
+  {
+    "name": "活动创作-更正信息",
+    "context": {
+      "source": "offline://workshop",
+      "userGoal": "为工作坊剪一段报名预告，给出准确的报名截止时间和文案。",
+      "segments": [
+        {
+          "startMs": 0,
+          "endMs": 60000,
+          "transcript": "木工工作坊将亲手制作小板凳，原计划周四截止报名。",
+          "ocrTexts": [],
+          "evidenceFrames": []
+        },
+        {
+          "startMs": 60000,
+          "endMs": 120000,
+          "transcript": "报名截止时间延长到了周六。",
+          "ocrTexts": ["截止更新：周六"],
+          "evidenceFrames": ["frame_000065.jpg"]
+        }
+      ]
+    },
+    "expectedKeywords": ["木工", "板凳", "周六"],
+    "mode": "CREATION",
+    "rubric": {
+      "requiredFacts": ["木工工作坊制作小板凳", "原定周四截止", "报名延长至周六"],
+      "requirements": ["标注制作内容和更正通知对应的起止时间", "标题、简介与口播采用最新截止时间，前后信息连贯"],
+      "forbiddenClaims": ["最终周四截止报名", "活动在周六举办"]
+    }
   }
 ]

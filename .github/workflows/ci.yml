@@ -22,6 +22,10 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
+      - name: Install OCR test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim fonts-noto-cjk
       - run: ./mvnw test
 
   frontend:

@@ -222,8 +222,8 @@ curl http://localhost:9090/health
 
 - `cases` 保留规则指标和关键词覆盖率。目标完成度、事实忠实度、证据可靠性、内容完整性和结构规范性分别占 30%、30%、20%、10%、10%。总分至少 80、忠实度至少 3/4 且未触发禁止项才通过。
 - `summary` 仅对 `SCORED` 样例计算平均分和通过率。缺少量表、生成失败、评审失败分别计数。生成、评审、校准分别汇总模型用量。
-- `calibration` 对照固定答案的预期通过状态及禁止项判定。两条关键错误反例还要求忠实度低于 3 分。评审失败时 `matched` 为空。
-- 通过 `AGENT_EVALUATION_BASELINE` 指定历史报告路径。两批全部打分成功且数据集哈希、量表版本、Judge 模型名一致时，`comparison` 给出本次平均分和通过率相对基线的差值。
+- `calibration` 对照固定答案的预期通过状态和禁止项列表 `expectedCriticalErrors`。实际违规项与预期集合必须完全一致，忽略顺序和重复项。两条关键错误反例还要求忠实度低于 3 分。评审失败时 `matched` 为空。
+- 通过 `AGENT_EVALUATION_BASELINE` 指定历史报告路径。两批全部打分成功且数据集哈希、量表版本、Judge 模型名一致时，`comparison` 给出本次平均分和通过率相对基线的差值。新报告将换行符统一为 LF 后计算 SHA-256，比较时也接受同一数据集的旧版 CRLF 哈希。
 
 样例及标注位于 `src/main/resources/evaluation/`。在 `server` 下执行 `.\mvnw.cmd test` 可用模拟响应验证评分和报告。
 

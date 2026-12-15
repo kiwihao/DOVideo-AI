@@ -8,6 +8,7 @@ import com.example.server.dto.RubricEvaluationResult;
 import com.example.server.dto.VideoContext;
 import com.example.server.service.OfflineEvaluationReport.Calibration;
 import com.example.server.service.OfflineEvaluationReport.CaseResult;
+import com.example.server.service.OfflineEvaluationReport.DatasetHashes;
 import com.example.server.service.OfflineEvaluationReport.Stage;
 import com.example.server.service.OfflineEvaluationReport.Status;
 import com.example.server.service.mode.ModeProfile;
@@ -26,13 +27,12 @@ import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 @Component
@@ -77,7 +77,7 @@ public class OfflineAgentEvaluationRunner implements ApplicationRunner {
     public void run(ApplicationArguments args) throws Exception {
         long started = System.nanoTime();
         byte[] dataset = new ClassPathResource("evaluation/golden-video-tasks.json").getContentAsByteArray();
-        String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(dataset));
+        DatasetHashes hashes = DatasetHashes.from(dataset);
         List<GoldenTask> tasks = objectMapper.readValue(dataset, new TypeReference<>() { });
         List<ReferenceAnswer> references = objectMapper.readValue(
                 new ClassPathResource("evaluation/judge-calibration.json").getContentAsByteArray(),
@@ -105,15 +105,15 @@ public class OfflineAgentEvaluationRunner implements ApplicationRunner {
             RubricEvaluationResult rubric = result.rubric();
             Boolean matched = rubric == null ? null : reference.matches(rubric);
             calibration.add(new Calibration(reference.name(), reference.expectedPass(),
-                    reference.expectedCriticalError(), matched, result));
+                    reference.expectedCriticalErrors(), matched, result));
         }
 
         var summary = OfflineEvaluationReport.summarize(cases, calibration);
-        var comparison = OfflineEvaluationReport.compare(baseline, hash, judgeModel, summary);
+        var comparison = OfflineEvaluationReport.compare(baseline, hashes, judgeModel, summary);
         if (baseline != null && comparison == null) {
             log.warn("跳过版本对比，请确认两次评测均完整，且样例、量表版本与评审模型一致");
         }
-        var report = new OfflineEvaluationReport(runId, hash, RubricEvaluationService.VERSION, generationModel,
+        var report = new OfflineEvaluationReport(runId, hashes.canonical(), RubricEvaluationService.VERSION, generationModel,
                 judgeModel, elapsed(started), summary, cases, calibration, comparison);
         Path file = output.resolve("rubric-" + runId + ".json");
         objectMapper.writerWithDefaultPrettyPrinter().writeValue(file.toFile(), report);
@@ -199,11 +199,15 @@ public class OfflineAgentEvaluationRunner implements ApplicationRunner {
     }
 
     record ReferenceAnswer(String name, String taskName, AnalysisResult answer,
-                           boolean expectedPass, boolean expectedCriticalError) {
+                           boolean expectedPass, List<String> expectedCriticalErrors) {
+        ReferenceAnswer {
+            expectedCriticalErrors = List.copyOf(expectedCriticalErrors);
+        }
+
         boolean matches(RubricEvaluationResult result) {
-            boolean violated = !result.criticalErrors().isEmpty();
-            return result.passed() == expectedPass && violated == expectedCriticalError
-                    && (!expectedCriticalError || result.faithfulness().score() < 3);
+            return result.passed() == expectedPass
+                    && Set.copyOf(expectedCriticalErrors).equals(Set.copyOf(result.criticalErrors()))
+                    && (expectedCriticalErrors.isEmpty() || result.faithfulness().score() < 3);
         }
     }
 }

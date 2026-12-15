@@ -6,6 +6,7 @@ import com.example.server.dto.AnalysisResult;
 import com.example.server.dto.RubricDefinition;
 import com.example.server.dto.VideoContext;
 import com.example.server.service.OfflineAgentEvaluationRunner.GoldenTask;
+import com.example.server.service.OfflineEvaluationReport.DatasetHashes;
 import com.example.server.service.OfflineEvaluationReport.Status;
 import com.example.server.service.mode.ModeProfile;
 import com.example.server.service.mode.ModeRegistry;
@@ -19,14 +20,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -91,8 +96,9 @@ class OfflineAgentEvaluationRunnerTest {
         assertEquals(1, summary.judgeUsage().calls());
     }
 
-    @Test
-    void fullBatchIsolatesFailuresCostsAndCalibration() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fullBatchIsolatesFailuresCostsAndCalibration(boolean reportWrongViolation) throws Exception {
         when(loop.run(isNull(), any(), any())).thenThrow(new IllegalStateException("generation failure"))
                 .thenAnswer(invocation -> {
                     telemetry.modelCall("EXECUTOR", "input", "output", 1, 1, System.nanoTime());
@@ -107,11 +113,13 @@ class OfflineAgentEvaluationRunnerTest {
                     assertFalse(prompt.contains("SECRET_CRITIC"));
                     assertFalse(prompt.contains("SECRET_PLAN"));
                     assertFalse(prompt.contains("expectedPass"));
+                    assertFalse(prompt.contains("expectedCriticalErrors"));
                     var data = mapper.readTree(prompt);
                     String claim = data.at("/answer/conclusions/0").asText();
                     if (claim.contains("最终确定8月3日") || claim.contains("张明已在")) {
-                        String forbidden = data.at("/rubric/forbiddenClaims/0").asText();
-                        if (claim.contains("最终确定8月3日")) forbidden = data.at("/rubric/forbiddenClaims/1").asText();
+                        int expectedIndex = claim.contains("最终确定8月3日") ? 1 : 0;
+                        int index = reportWrongViolation ? 1 - expectedIndex : expectedIndex;
+                        String forbidden = data.at("/rubric/forbiddenClaims/" + index).asText();
                         return reply(GOOD.replace("[]", mapper.writeValueAsString(List.of(forbidden)))
                                 .replace("\"faithfulness\":{\"score\":4", "\"faithfulness\":{\"score\":1"));
                     }
@@ -133,7 +141,11 @@ class OfflineAgentEvaluationRunnerTest {
         assertEquals(19, summary.judgeUsage().calls());
         assertEquals(1, summary.judgeUsage().failedCalls());
         assertEquals(4, summary.calibrationUsage().calls());
-        assertEquals(4, summary.calibrationMatched());
+        assertEquals(reportWrongViolation ? 2 : 4, summary.calibrationMatched());
+        for (var item : report.calibration()) {
+            assertEquals(item.expectedPass() || !reportWrongViolation, item.matched());
+            assertEquals(item.expectedPass(), item.expectedCriticalErrors().isEmpty());
+        }
         assertEquals(0, summary.calibrationFailures());
         assertEquals(2, report.calibration().stream().filter(item -> !item.expectedPass()).count());
         assertEquals("judge", report.judgeModel());
@@ -142,20 +154,47 @@ class OfflineAgentEvaluationRunnerTest {
         for (AnalysisMode mode : AnalysisMode.values()) {
             assertEquals(5, report.cases().stream().filter(item -> item.mode() == mode).count());
         }
-        assertNull(OfflineEvaluationReport.compare(report, report.datasetHash(), "judge", summary));
+        var dataset = new ClassPathResource("evaluation/golden-video-tasks.json").getContentAsByteArray();
+        var hashes = DatasetHashes.from(dataset);
+        assertEquals(hashes.canonical(), report.datasetHash());
+        assertNull(OfflineEvaluationReport.compare(report, hashes, "judge", summary));
     }
 
     @Test
-    void comparesOnlyCompleteBatchesWithSameDatasetAndJudge() {
+    void readsLegacyCalibrationInBaselineReports() throws Exception {
+        var report = mapper.readValue("""
+                {"calibration":[{"name":"旧反例","expectedPass":false,"expectedCriticalError":true,"matched":true}]}
+                """, OfflineEvaluationReport.class);
+        assertTrue(report.calibration().getFirst().matched());
+    }
+
+    @Test
+    void datasetHashIgnoresLineEndingsButPreservesContent() throws Exception {
+        String lf = "[\n  \"中文\\n原文\"\n]\n";
+        var hashes = DatasetHashes.from(lf.getBytes(UTF_8));
+        for (String newline : List.of("\r\n", "\r")) {
+            assertEquals(hashes.canonical(), DatasetHashes.from(lf.replace("\n", newline).getBytes(UTF_8)).canonical());
+        }
+        assertFalse(hashes.matches(DatasetHashes.from(lf.replace("原文", "改写").getBytes(UTF_8)).canonical()));
+        assertFalse(hashes.matches(DatasetHashes.from(lf.replace("\\n", "\\r\\n").getBytes(UTF_8)).canonical()));
+    }
+
+    @Test
+    void comparesOnlyCompleteBatchesWithSameDatasetAndJudge() throws Exception {
         when(loop.run(isNull(), any(), any())).thenReturn(generate(context, new ModeRegistry().of(task.mode())));
         when(model.chat(any(ChatMessage[].class))).thenReturn(reply(GOOD));
         var result = runner().generateAndScore(-1, task);
         var summary = OfflineEvaluationReport.summarize(List.of(result), List.of());
-        var baseline = new OfflineEvaluationReport("old", "hash", RubricEvaluationService.VERSION,
-                "previous", "judge", 1, summary, List.of(result), List.of(), null);
-        assertEquals(0, OfflineEvaluationReport.compare(baseline, "hash", "judge", summary).averageScoreDelta());
-        assertNull(OfflineEvaluationReport.compare(baseline, "hash", "other", summary));
-        assertNull(OfflineEvaluationReport.compare(baseline, "changed", "judge", summary));
+        var hashes = DatasetHashes.from("[\n]\n".getBytes(UTF_8));
+        var changed = DatasetHashes.from("[1]\n".getBytes(UTF_8));
+        for (String original : List.of("[\n]\n", "[\r\n]\r\n")) {
+            String oldHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(original.getBytes(UTF_8)));
+            var baseline = new OfflineEvaluationReport("old", oldHash, RubricEvaluationService.VERSION,
+                    "previous", "judge", 1, summary, List.of(result), List.of(), null);
+            assertEquals(0, OfflineEvaluationReport.compare(baseline, hashes, "judge", summary).averageScoreDelta());
+            assertNull(OfflineEvaluationReport.compare(baseline, hashes, "other", summary));
+            assertNull(OfflineEvaluationReport.compare(baseline, changed, "judge", summary));
+        }
     }
 
     private ChatResponse reply(String text) {

@@ -3,8 +3,10 @@ package com.example.server.service;
 import com.example.server.dto.AgentState;
 import com.example.server.dto.AnalysisMode;
 import com.example.server.dto.AnalysisResult;
-import com.example.server.dto.TaskStatus;
+import com.example.server.dto.AnalysisRunRecord;
+import com.example.server.dto.AnalysisRunRecord.RunToken;
 import com.example.server.dto.TaskStage;
+import com.example.server.dto.TaskStatus;
 import com.example.server.dto.VideoContext;
 import com.example.server.service.CriticRetryPolicy.Reason;
 import com.example.server.service.mode.ModeProfile;
@@ -18,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /** 受控 Agent 编排器：恢复状态、执行一轮分析、校验证据，再决定结束还是补跑。 */
@@ -26,6 +29,30 @@ public class AgentLoopService {
 
     private static final Logger log = LoggerFactory.getLogger(AgentLoopService.class);
     private static final int MAX_PLAN_TASKS = 5;
+
+    /** P1-3 分组消融臂：生产路径不受影响，仍走完整有界闭环。 */
+    public enum AblationArm {
+        R0,
+        R1,
+        R2,
+        R3
+    }
+
+    /** P1-3 离线消融统一预算上限。 */
+    public record ExperimentBudget(
+            int maxRounds,
+            long maxDurationMs,
+            long maxEstimatedTokens,
+            double maxEstimatedCost,
+            int maxModelCalls
+    ) {
+        public ExperimentBudget {
+            if (maxRounds < 1 || maxDurationMs < 1 || maxEstimatedTokens < 1
+                    || maxEstimatedCost < 0 || maxModelCalls < 1) {
+                throw new IllegalArgumentException("消融实验预算配置无效");
+            }
+        }
+    }
 
     private final DeepSeekUtils deepSeekUtils;
     private final LongVideoContextService longVideoContextService;
@@ -64,7 +91,7 @@ public class AgentLoopService {
     }
 
     public AgentState run(VideoContext context) {
-        return run(null, context, null);
+        return run((Long) null, context, null);
     }
 
     /** 兼容旧调用方:无模式 = GENERAL(空指令 Profile)。 */
@@ -74,9 +101,217 @@ public class AgentLoopService {
 
     /** 执行受控分析。无模式时等价于 GENERAL。 */
     public AgentState run(Long mediaId, VideoContext context, ModeProfile profile) {
+        return executeControlled(null, mediaId, mediaId, context, profile);
+    }
+
+    /**
+     * 无状态追问入口：仅用 retrievalMediaId 执行只读长视频证据检索，绝不读写任何分析任务的持久化
+     * plan / criticState / stage / result Checkpoint，避免与同目标活跃任务互相干扰。
+     */
+    public AgentState runStateless(Long retrievalMediaId, VideoContext context, ModeProfile profile) {
+        return executeControlled(null, null, retrievalMediaId, context, profile);
+    }
+
+    /** 带持久化运行围栏令牌的执行入口：用于 MQ 消费者与崩溃恢复。 */
+    public AgentState runWithToken(RunToken token, VideoContext context, ModeProfile profile) {
+        if (token == null) throw new IllegalArgumentException("RunToken is required");
+        return executeControlled(token, token.mediaId(), token.mediaId(), context, profile);
+    }
+
+    /**
+     * P1-3 离线消融入口：R0/R1/R2/R3 共用相同的固定初始切片、模式、预算与轮次上限。
+     * 完整上下文仅对 R3 定向检索可见，R0/R1/R2 与 Planner 始终只见同一初始切片。
+     * 强制开启无隐藏重试作用域，并施加角色级严格调用上限（R0<=1、R1<=2、R2/R3<=budget.maxModelCalls）。
+     */
+    public AgentState runExperiment(VideoContext full,
+                                    ModeProfile profile,
+                                    AblationArm arm,
+                                    List<Integer> initialSegmentIndices,
+                                    ExperimentBudget budget) {
+        validateContext(full);
+        if (arm == null) throw new IllegalArgumentException("AblationArm is required");
+        if (budget == null) throw new IllegalArgumentException("ExperimentBudget is required");
+        validateStrictIndices(initialSegmentIndices, full.segments().size(), "初始证据片段下标");
+
+        VideoContext initialSlice = restoreContextByIndices(full, initialSegmentIndices);
+        String contextVersion = full.fingerprint();
+        int armCallCap = switch (arm) {
+            case R0 -> Math.min(budget.maxModelCalls(), 1);
+            case R1 -> Math.min(budget.maxModelCalls(), 2);
+            case R2, R3 -> budget.maxModelCalls();
+        };
+        ExperimentBudget effectiveBudget = new ExperimentBudget(
+                budget.maxRounds(),
+                budget.maxDurationMs(),
+                budget.maxEstimatedTokens(),
+                budget.maxEstimatedCost(),
+                armCallCap);
+        try (AutoCloseable ignoredNoRetry = DeepSeekUtils.strictNoRetryScope();
+             AgentExecutionBudget.Scope ignored = AgentExecutionBudget.open(
+                     effectiveBudget.maxDurationMs(), stage -> checkExperimentUsage(stage, effectiveBudget))) {
+            return runExperimentWithinBudget(
+                    full, initialSlice, initialSegmentIndices, contextVersion, profile, arm, effectiveBudget);
+        } catch (BudgetExceededException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            RuntimeException exhausted = AgentExecutionBudget.exhaustion(e);
+            if (exhausted == null) throw e;
+            if (exhausted instanceof BudgetExceededException usage) throw usage;
+            telemetry.incrementCurrent("budgetTerminations", 1);
+            throw new BudgetExceededException(exhausted.getMessage(), e);
+        } catch (Exception e) {
+            throw new IllegalStateException("关闭无重试实验作用域失败", e);
+        }
+    }
+
+    private AgentState runExperimentWithinBudget(VideoContext full,
+                                                 VideoContext initialSlice,
+                                                 List<Integer> initialIndices,
+                                                 String contextVersion,
+                                                 ModeProfile profile,
+                                                 AblationArm arm,
+                                                 ExperimentBudget budget) {
+        List<String> initialIds = EvidenceSelection.ids(full, initialSlice);
+        if (arm == AblationArm.R0) {
+            AgentExecutionBudget.check("R0 Executor");
+            AnalysisResult result = repairTitleIfBlank(
+                    deepSeekUtils.executeDirect(initialSlice, executeInstruction(profile)));
+            AgentExecutionBudget.check("R0 Output");
+            validateResult(result, profile);
+            AgentState.Decision decision = snapshotWithCaps(
+                    1, "SINGLE_SHOT", "COMPLETE", "SINGLE_SHOT",
+                    List.of(), "", initialIds, List.of(), budget.maxRounds(), budget.maxEstimatedTokens(), budget.maxEstimatedCost());
+            telemetry.decision(decision);
+            AgentState.DraftMeta meta = new AgentState.DraftMeta(null, null, 1L, contextVersion, initialIndices);
+            return new AgentState(full.userGoal(), null, result, null, 1, List.of(decision), initialIndices, meta);
+        }
+
+        AgentExecutionBudget.check("Planner");
+        AgentState.AgentPlan plan = resolvePlan(null, null, initialSlice, null, profile);
+        AgentExecutionBudget.check("Planner");
+
+        if (arm == AblationArm.R1) {
+            AgentExecutionBudget.check("R1 Executor");
+            AnalysisResult result = repairTitleIfBlank(
+                    deepSeekUtils.execute(initialSlice, plan, null, executeInstruction(profile)));
+            AgentExecutionBudget.check("R1 Output");
+            validateResult(result, profile);
+            AgentState.Decision decision = snapshotWithCaps(
+                    1, "PLAN_ONLY", "COMPLETE", "PLAN_ONLY",
+                    List.of(), "", initialIds, List.of(), budget.maxRounds(), budget.maxEstimatedTokens(), budget.maxEstimatedCost());
+            telemetry.decision(decision);
+            AgentState.DraftMeta meta = new AgentState.DraftMeta(null, null, 1L, contextVersion, initialIndices);
+            return new AgentState(full.userGoal(), plan, result, null, 1, List.of(decision), initialIndices, meta);
+        }
+
+        // R2 与 R3 共享 Planner、Executor、Critic、本地护栏与有界修订；唯一变量是 R3 允许定向补检未见片段。
+        boolean allowRetrieval = arm == AblationArm.R3;
+        AgentState state = new AgentState(full.userGoal(), plan, null, null, 0, List.of(), initialIndices, null);
+        VideoContext selected = initialSlice;
+        while (!stopped(state)) {
+            if (!state.segmentIndices().isEmpty()) {
+                selected = restoreContextByIndices(full, state.segmentIndices());
+            }
+            int round = state.round() + 1;
+            try {
+                AgentExecutionBudget.check("Agent Round " + round);
+                state = executeDraft(null, null, full, selected, state, profile, contextVersion);
+                AgentExecutionBudget.check("Executor");
+                state = critiqueRound(null, null, selected, state, profile);
+                AgentExecutionBudget.check("Critic");
+                state = decideExperiment(full, selected, state, profile, allowRetrieval, budget);
+            } catch (RuntimeException e) {
+                recordFailure(round, full, selected, e);
+                throw e;
+            }
+        }
+        validateResult(state.result(), profile);
+        return state;
+    }
+
+    private AgentState decideExperiment(VideoContext full,
+                                        VideoContext selected,
+                                        AgentState state,
+                                        ModeProfile profile,
+                                        boolean allowRetrieval,
+                                        ExperimentBudget budget) {
+        boolean valid = isResultValid(state.result(), profile);
+        var issue = CriticRetryPolicy.identify(state.result(), state.critique(), valid);
+        var reason = issue.reason();
+        List<String> currentIds = EvidenceSelection.ids(full, selected);
+        List<String> addedIds = List.of();
+        VideoContext next = selected;
+        AgentState.AgentPlan plan = state.plan();
+        String action = reason.action;
+        String stop = "";
+
+        if (reason == Reason.PASSED) {
+            stop = "PASSED";
+        } else if (state.round() >= budget.maxRounds()) {
+            action = "STOP";
+            stop = valid ? "ROUND_LIMIT" : "INVALID_STRUCTURE";
+        } else if (reason.requiresEvidence()) {
+            if (allowRetrieval) {
+                var seen = new HashSet<>(currentIds);
+                state.decisions().forEach(d -> seen.addAll(d.selectedIds()));
+                if (!seen.containsAll(EvidenceSelection.ids(full, full))) {
+                    next = refresh(null, full, selected, state, reason, seen);
+                    AgentExecutionBudget.check("Evidence refresh");
+                    addedIds = EvidenceSelection.ids(full, next).stream().filter(id -> !seen.contains(id)).toList();
+                }
+            }
+            if (addedIds.isEmpty()) {
+                next = selected;
+                // R2 永不补检，R3 无未见片段时退回与 R2 相同的单次原证据内修订/标记未知，
+                // 在未变证据上若重复同一问题摘要立即停止，防止死循环。
+                boolean repeatedUnchanged = state.decisions().stream().anyMatch(d ->
+                        d.addedIds().isEmpty() && d.issueDigest().equals(issue.digest()));
+                if (repeatedUnchanged) {
+                    action = reason == Reason.CONFLICT ? "KEEP_CONFLICT" : "MARK_UNKNOWN";
+                    stop = "REPEATED_ISSUE";
+                } else {
+                    action = "REWRITE_IN_CONTEXT";
+                    telemetry.incrementCurrent("criticRewriteOnlyRetries", 1);
+                }
+            }
+        } else if (issue.repeated(state.decisions())) {
+            action = "STOP";
+            stop = valid ? "REPEATED_ISSUE" : "INVALID_STRUCTURE";
+        } else if (reason == Reason.MISSING_GOAL) {
+            plan = revisePlanForRetry(null, null, selected, plan, state.critique(), profile);
+            AgentExecutionBudget.check("Replanner");
+        } else {
+            telemetry.incrementCurrent("criticRewriteOnlyRetries", 1);
+        }
+
+        AgentState.Decision decision = snapshotWithCaps(
+                state.round(), reason.name(), action, stop,
+                issue.claimIndices(), issue.digest(), currentIds, addedIds,
+                budget.maxRounds(), budget.maxEstimatedTokens(), budget.maxEstimatedCost());
+        List<AgentState.Decision> history = new ArrayList<>(state.decisions());
+        history.add(decision);
+        telemetry.decision(decision);
+        return new AgentState(state.goal(), plan, state.result(), state.critique(),
+                state.round(), history, indices(full, next), state.meta());
+    }
+
+    private AgentState executeControlled(RunToken token,
+                                         Long checkpointMediaId,
+                                         Long retrievalMediaId,
+                                         VideoContext context,
+                                         ModeProfile profile) {
         validateContext(context);
-        try (AgentExecutionBudget.Scope ignored = AgentExecutionBudget.open(maxDurationMs, this::checkUsage)) {
-            return runWithinBudget(mediaId, context, profile);
+        long remainingBudgetMs = maxDurationMs;
+        if (token != null) {
+            long spentMs = telemetry.currentCumulativeElapsedMs();
+            if (spentMs >= maxDurationMs) {
+                telemetry.incrementCurrent("budgetTerminations", 1);
+                throw new BudgetExceededException("Agent 恢复启动已停止：累计耗时已达到上限 " + maxDurationMs + "ms");
+            }
+            remainingBudgetMs = maxDurationMs - spentMs;
+        }
+        try (AgentExecutionBudget.Scope ignored = AgentExecutionBudget.open(remainingBudgetMs, this::checkUsage)) {
+            return runWithinBudget(token, checkpointMediaId, retrievalMediaId, context, profile);
         } catch (BudgetExceededException e) {
             throw e;
         } catch (RuntimeException e) {
@@ -88,13 +323,43 @@ public class AgentLoopService {
         }
     }
 
-    private AgentState runWithinBudget(Long mediaId, VideoContext context, ModeProfile profile) {
-        AgentState state = mediaId == null ? null
-                : checkpointService.loadCriticState(mediaId, context.userGoal(), modeOf(profile));
+    private AgentState runWithinBudget(RunToken token,
+                                       Long mediaId,
+                                       Long retrievalMediaId,
+                                       VideoContext context,
+                                       ModeProfile profile) {
+        String contextVersion = context.fingerprint();
+        AgentState state;
+        if (token != null) {
+            AgentCheckpointService.ResumeSnapshot resumeSnap = checkpointService.loadForResume(token);
+            if (resumeSnap.context() == null) {
+                telemetry.recordRejection(token, TaskStage.CONTEXT_CHANGED, "CONTEXT_CHANGED",
+                        0, null, "expected=" + contextVersion + " actual=ABSENT");
+                throw new AgentCheckpointService.ContextChangedException(contextVersion, "ABSENT");
+            }
+            String dbContextVersion = resumeSnap.context().fingerprint();
+            if (!contextVersion.equals(dbContextVersion)) {
+                telemetry.recordRejection(token, TaskStage.CONTEXT_CHANGED, "CONTEXT_CHANGED",
+                        0, null, "expected=" + contextVersion + " actual=" + dbContextVersion);
+                throw new AgentCheckpointService.ContextChangedException(contextVersion, dbContextVersion);
+            }
+            state = resumeSnap.criticState();
+        } else {
+            state = mediaId == null ? null
+                    : checkpointService.loadCriticState(mediaId, context.userGoal(), modeOf(profile));
+        }
+
+        // 恢复路径：先严格校验上下文快照指纹、运行身份、计划合法性及原始/下一轮片段下标与证据 ID，再决定是否终结或从 Critic 接续。
+        if (state != null) {
+            verifySavedStateForResume(token, context, contextVersion, state);
+        }
+
         if (state != null && state.critique() != null && (stopped(state)
                 || state.round() >= maxRounds || state.critique().passed())) {
             if (isPlanValid(state.plan()) && isResultValid(state.result(), profile)) {
-                checkpointService.saveResult(mediaId, state, modeOf(profile));
+                if (token == null && mediaId != null) {
+                    checkpointService.saveResult(mediaId, state, modeOf(profile));
+                }
                 telemetry.incrementCurrent("terminalCheckpointHits", 1);
                 return state;
             }
@@ -106,60 +371,177 @@ public class AgentLoopService {
 
         VideoContext selected = null;
         AgentState.AgentPlan plan;
+        boolean resumingInFlight = state != null;
         try {
-            selected = state == null || state.segmentIndices().isEmpty()
-                    ? longVideoContextService.selectRelevant(mediaId, context)
-                    : restoreContext(context, state);
-            AgentExecutionBudget.check("Retrieval");
-            validateContext(selected);
-            plan = resolvePlan(mediaId, selected, state, profile);
-            AgentExecutionBudget.check("Planner");
+            if (resumingInFlight) {
+                // 恢复在途状态时忽略独立 plan 行，直接使用已绑定在草稿/状态上的 plan；跳过检索、Planner 和回退的 PLAN_COMPLETED 事件。
+                plan = state.plan();
+                List<Integer> activeIndices = resolveActiveIndices(state, token);
+                selected = activeIndices.isEmpty()
+                        ? longVideoContextService.selectRelevant(retrievalMediaId, context)
+                        : restoreContextByIndices(context, activeIndices);
+                validateContext(selected);
+            } else {
+                selected = longVideoContextService.selectRelevant(retrievalMediaId, context);
+                AgentExecutionBudget.check("Retrieval");
+                validateContext(selected);
+                plan = resolvePlan(token, mediaId, selected, null, profile);
+                AgentExecutionBudget.check("Planner");
+                publishStage(token, mediaId, context.userGoal(), modeOf(profile),
+                        "Planner 已完成任务拆解", TaskStage.PLAN_COMPLETED);
+                state = new AgentState(context.userGoal(), plan, null, null, 0);
+            }
         } catch (RuntimeException e) {
             recordFailure(0, context, selected, e);
             throw e;
         }
-        publishStage(mediaId, context.userGoal(), modeOf(profile),
-                "Planner 已完成任务拆解", TaskStage.PLAN_COMPLETED);
-        if (state == null) {
-            state = new AgentState(context.userGoal(), plan, null, null, 0);
-        } else if (!plan.equals(state.plan())) {
-            state = new AgentState(state.goal(), plan, state.result(), state.critique(), state.round(),
-                    state.decisions(), state.segmentIndices());
-        }
+
         if (state.critique() != null && state.decisions().isEmpty()) {
             // 旧检查点只存审查结果，尚未计算下一步。
-            state = decide(mediaId, context, selected, state, profile);
+            state = decide(token, mediaId, retrievalMediaId, context, selected, state, profile);
         }
 
         while (!stopped(state)) {
-            if (!state.segmentIndices().isEmpty()) selected = restoreContext(context, state);
             boolean resumeDraft = state.critique() == null && state.round() > 0;
+            List<Integer> activeIndices = resolveActiveIndices(state, token);
+            if (!activeIndices.isEmpty()) {
+                selected = restoreContextByIndices(context, activeIndices);
+            }
             int round = resumeDraft ? state.round() : state.round() + 1;
             try {
                 AgentExecutionBudget.check("Agent Round " + round);
                 if (resumeDraft) {
-                    telemetry.incrementCurrent("criticCheckpointResumes", 1);
+                    long draftVersion = state.meta() != null ? state.meta().draftVersion() : state.round();
+                    List<String> selectedIds = EvidenceSelection.ids(context, selected);
+                    // 在发起 Critic 模型调用之前先落盘 criticCheckpointResumes 与恢复时间线（fail-closed）。
+                    telemetry.recordDraftResumed(token, round, draftVersion, contextVersion, selectedIds);
                 } else {
-                    state = executeDraft(mediaId, context, selected, state, profile);
+                    state = executeDraft(token, mediaId, context, selected, state, profile, contextVersion);
                     AgentExecutionBudget.check("Executor");
                 }
-                state = critiqueRound(mediaId, selected, state, profile);
+                state = critiqueRound(token, mediaId, selected, state, profile);
                 AgentExecutionBudget.check("Critic");
-                state = decide(mediaId, context, selected, state, profile);
+                state = decide(token, mediaId, retrievalMediaId, context, selected, state, profile);
             } catch (RuntimeException e) {
                 recordFailure(round, context, selected, e);
                 throw e;
             }
         }
         validateResult(state.result(), profile);
-        if (mediaId != null) checkpointService.saveResult(mediaId, state, modeOf(profile));
+        if (token == null && mediaId != null) {
+            checkpointService.saveResult(mediaId, state, modeOf(profile));
+        }
         return state;
+    }
+
+    private void verifySavedStateForResume(RunToken token,
+                                           VideoContext full,
+                                           String currentContextVersion,
+                                           AgentState state) {
+        AgentState.DraftMeta meta = state.meta();
+        if (token != null && meta == null) {
+            telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                    state.round(), null, "missing_draft_meta");
+            throw new AgentCheckpointService.UnverifiedDraftException("历史在途草稿缺少元数据，拒绝无校验恢复");
+        }
+        if (meta != null) {
+            if (token != null && (!Objects.equals(meta.messageId(), token.messageId())
+                    || !Objects.equals(meta.revisionId(), token.revisionId()))) {
+                telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                        state.round(), meta.draftVersion(), "draft_run_identity_mismatch");
+                throw new AgentCheckpointService.UnverifiedDraftException("已保存草稿与当前运行身份不匹配");
+            }
+            if (meta.contextVersion() == null || meta.contextVersion().isBlank()) {
+                telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                        state.round(), meta.draftVersion(), "missing_context_version");
+                throw new AgentCheckpointService.UnverifiedDraftException("草稿缺少上下文快照指纹");
+            }
+            if (!currentContextVersion.equals(meta.contextVersion())) {
+                telemetry.recordRejection(token, TaskStage.CONTEXT_CHANGED, "CONTEXT_CHANGED",
+                        state.round(), meta.draftVersion(),
+                        "expected=" + meta.contextVersion() + " actual=" + currentContextVersion);
+                throw new AgentCheckpointService.ContextChangedException(meta.contextVersion(), currentContextVersion);
+            }
+            if (token != null && !isPlanValid(state.plan())) {
+                telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                        state.round(), meta.draftVersion(), "invalid_saved_plan");
+                throw new AgentCheckpointService.UnverifiedDraftException("已保存草稿的 Planner 计划无效");
+            }
+            boolean unreviewedDraft = state.critique() == null && state.round() > 0;
+            if (token != null && unreviewedDraft && meta.draftIndices().isEmpty()) {
+                telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                        state.round(), meta.draftVersion(), "empty_draft_indices");
+                throw new AgentCheckpointService.UnverifiedDraftException("已保存草稿缺少原始 draftIndices");
+            }
+            if (!meta.draftIndices().isEmpty()) {
+                try {
+                    validateStrictIndices(meta.draftIndices(), full.segments().size(), "原始草稿片段下标");
+                } catch (IllegalArgumentException invalid) {
+                    telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                            state.round(), meta.draftVersion(), "invalid_draft_indices");
+                    throw new AgentCheckpointService.UnverifiedDraftException("原始草稿片段下标非法: " + invalid.getMessage());
+                }
+                VideoContext restoredDraftSlice = restoreContextByIndices(full, meta.draftIndices());
+                List<String> restoredIds = EvidenceSelection.ids(full, restoredDraftSlice);
+                if (restoredIds.isEmpty()) {
+                    telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                            state.round(), meta.draftVersion(), "empty_restored_evidence_ids");
+                    throw new AgentCheckpointService.UnverifiedDraftException("恢复切片未映射出有效证据 ID");
+                }
+                if (token != null && !meta.draftSelectedIds().isEmpty() && !restoredIds.equals(meta.draftSelectedIds())) {
+                    telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                            state.round(), meta.draftVersion(),
+                            "draft_evidence_mismatch expected=" + meta.draftSelectedIds() + " actual=" + restoredIds);
+                    throw new AgentCheckpointService.UnverifiedDraftException("恢复切片证据 ID 与已保存草稿选择不一致");
+                }
+                if (token != null && state.critique() != null && !state.decisions().isEmpty()) {
+                    AgentState.Decision lastDecision = state.decisions().getLast();
+                    if (lastDecision.round() == state.round()
+                            && !lastDecision.selectedIds().isEmpty()
+                            && !restoredIds.equals(lastDecision.selectedIds())) {
+                        telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                                state.round(), meta.draftVersion(), "decision_selected_ids_mismatch");
+                        throw new AgentCheckpointService.UnverifiedDraftException("已保存草稿切片与同轮决策记录的证据 ID 不一致");
+                    }
+                }
+            }
+            if (!state.segmentIndices().isEmpty()) {
+                try {
+                    validateStrictIndices(state.segmentIndices(), full.segments().size(), "下一轮片段下标");
+                } catch (IllegalArgumentException invalid) {
+                    telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                            state.round(), meta.draftVersion(), "invalid_next_indices");
+                    throw new AgentCheckpointService.UnverifiedDraftException("下一轮片段下标非法: " + invalid.getMessage());
+                }
+            } else if (token != null && !unreviewedDraft) {
+                telemetry.recordRejection(token, TaskStage.UNVERIFIED_DRAFT, "UNVERIFIED_DRAFT",
+                        state.round(), meta.draftVersion(), "empty_next_indices");
+                throw new AgentCheckpointService.UnverifiedDraftException("已审查检查点缺少下一轮片段下标");
+            }
+        }
+    }
+
+    private List<Integer> resolveActiveIndices(AgentState state, RunToken token) {
+        if (state == null) return List.of();
+        boolean unreviewedDraft = state.critique() == null && state.round() > 0;
+        if (unreviewedDraft && state.meta() != null) {
+            if (token != null) {
+                return state.meta().draftIndices();
+            }
+            if (!state.meta().draftIndices().isEmpty()) {
+                return state.meta().draftIndices();
+            }
+        }
+        return state.segmentIndices();
     }
 
     private void recordFailure(int round, VideoContext full, VideoContext selected, RuntimeException e) {
         RuntimeException exhausted = AgentExecutionBudget.exhaustion(e);
         String failure = exhausted instanceof AgentExecutionBudget.DeadlineExceededException ? "DEADLINE"
-                : exhausted instanceof BudgetExceededException ? "BUDGET_EXHAUSTED" : "EXECUTION_FAILED";
+                : exhausted instanceof BudgetExceededException ? "BUDGET_EXHAUSTED"
+                : e instanceof AgentCheckpointService.ContextChangedException ? "CONTEXT_CHANGED"
+                : e instanceof AgentCheckpointService.UnverifiedDraftException ? "UNVERIFIED_DRAFT"
+                : "EXECUTION_FAILED";
         telemetry.decision(snapshot(round, "EXECUTION", "STOP", failure, List.of(), "",
                 selected == null ? List.of() : EvidenceSelection.ids(full, selected), List.of()));
     }
@@ -168,9 +550,9 @@ public class AgentLoopService {
         return !state.decisions().isEmpty() && !state.decisions().getLast().stopReason().isEmpty();
     }
 
-    private VideoContext restoreContext(VideoContext full, AgentState state) {
-        List<VideoContext.VideoSegment> selected = state.segmentIndices().stream().map(index -> {
-            if (index < 0 || index >= full.segments().size()) {
+    private VideoContext restoreContextByIndices(VideoContext full, List<Integer> segmentIndices) {
+        List<VideoContext.VideoSegment> selected = segmentIndices.stream().map(index -> {
+            if (index == null || index < 0 || index >= full.segments().size()) {
                 throw new IllegalArgumentException("检查点中的片段超出当前上下文范围");
             }
             return full.segments().get(index);
@@ -178,38 +560,64 @@ public class AgentLoopService {
         return new VideoContext(full.source(), full.userGoal(), selected);
     }
 
+    private void validateStrictIndices(List<Integer> segmentIndices, int segmentCount, String label) {
+        if (segmentIndices == null || segmentIndices.isEmpty()) {
+            throw new IllegalArgumentException(label + "不能为空");
+        }
+        int prev = -1;
+        for (Integer index : segmentIndices) {
+            if (index == null || index < 0 || index >= segmentCount) {
+                throw new IllegalArgumentException(label + "越界: " + index);
+            }
+            if (index <= prev) {
+                throw new IllegalArgumentException(label + "必须唯一且严格升序");
+            }
+            prev = index;
+        }
+    }
+
     private List<Integer> indices(VideoContext full, VideoContext selected) {
         return selected.segments().stream().map(full.segments()::indexOf).toList();
     }
 
-    private AgentState.AgentPlan resolvePlan(Long mediaId,
+    private AgentState.AgentPlan resolvePlan(RunToken token,
+                                             Long mediaId,
                                              VideoContext context,
                                              AgentState savedState,
                                              ModeProfile profile) {
-        AgentState.AgentPlan plan = mediaId == null
-                ? null
-                : checkpointService.loadPlan(mediaId, context.userGoal(), modeOf(profile));
+        AgentState.AgentPlan plan = token != null
+                ? checkpointService.loadPlanDb(mediaId, context.userGoal(), modeOf(profile))
+                : (mediaId == null ? null : checkpointService.loadPlan(mediaId, context.userGoal(), modeOf(profile)));
         if (plan == null && savedState != null) plan = savedState.plan();
         boolean shouldPersist = false;
         if (plan == null) {
             plan = deepSeekUtils.plan(context, planInstruction(profile));
             shouldPersist = true;
         }
-        if (!isPlanValid(plan)) {
+        if (!isPlanValid(plan) && !DeepSeekUtils.isStrictNoRetry()) {
             plan = deepSeekUtils.repairPlan(context, plan, planInstruction(profile));
             telemetry.incrementCurrent("planStructureRepairs", 1);
             shouldPersist = true;
         }
         validatePlan(plan);
-        if (mediaId != null && shouldPersist) {
-            checkpointService.savePlan(mediaId, context.userGoal(), modeOf(profile), plan);
+        if (shouldPersist) {
+            if (token != null) {
+                checkpointService.savePlanFenced(token, plan);
+            } else if (mediaId != null) {
+                checkpointService.savePlan(mediaId, context.userGoal(), modeOf(profile), plan);
+            }
         }
         return plan;
     }
 
-    private AgentState executeDraft(Long mediaId, VideoContext full, VideoContext selected,
-                                    AgentState previous, ModeProfile profile) {
-        publishStage(mediaId, full.userGoal(), modeOf(profile),
+    private AgentState executeDraft(RunToken token,
+                                    Long mediaId,
+                                    VideoContext full,
+                                    VideoContext selected,
+                                    AgentState previous,
+                                    ModeProfile profile,
+                                    String contextVersion) {
+        publishStage(token, mediaId, full.userGoal(), modeOf(profile),
                 "Executor 正在按计划生成结构化产物", TaskStage.EXECUTOR_STARTED);
         AnalysisResult result = previous.critique() == null
                 ? deepSeekUtils.execute(selected, previous.plan(), null, executeInstruction(profile))
@@ -218,23 +626,43 @@ public class AgentLoopService {
         if (!previous.decisions().isEmpty() && previous.decisions().getLast().action().equals("PATCH_GOAL")) {
             result = CriticRetryPolicy.patchGoal(previous.result(), result);
         }
-        if (result != null && result.title().isBlank()) {
-            result = new AnalysisResult("视频分析报告", result.conclusions(), result.evidence(),
-                    result.suggestions(), result.sections());
-            telemetry.incrementCurrent("localTitleRepairs", 1);
-        }
+        result = repairTitleIfBlank(result);
+        long nextDraftVersion = previous.meta() == null ? 1L : previous.meta().draftVersion() + 1L;
+        List<Integer> draftIndices = indices(full, selected);
+        List<String> draftSelectedIds = EvidenceSelection.ids(full, selected);
+        AgentState.DraftMeta meta = new AgentState.DraftMeta(
+                token == null ? null : token.messageId(),
+                token == null ? null : token.revisionId(),
+                nextDraftVersion,
+                contextVersion,
+                draftIndices,
+                draftSelectedIds);
         AgentState draft = new AgentState(full.userGoal(), previous.plan(), result, null,
-                previous.round() + 1, previous.decisions(), indices(full, selected));
-        if (mediaId != null) {
+                previous.round() + 1, previous.decisions(), draftIndices, meta);
+        telemetry.updateDraftMeta(nextDraftVersion, contextVersion);
+        if (token != null) {
+            AnalysisRunRecord saved = checkpointService.saveExecutionState(token, draft, telemetry.snapshotCurrent());
+            publishStageWithSeq(token, full.userGoal(), modeOf(profile),
+                    "Executor 草稿已保存，等待 Critic 核验", TaskStage.EXECUTOR_COMPLETED, saved.seq());
+        } else if (mediaId != null) {
             checkpointService.saveExecutionState(mediaId, draft, modeOf(profile));
-            publishStage(mediaId, full.userGoal(), modeOf(profile),
-                    "Executor 草稿已保存，开始校验证据", TaskStage.EXECUTOR_COMPLETED);
+            publishStage(null, mediaId, full.userGoal(), modeOf(profile),
+                    "Executor 草稿已保存，等待 Critic 核验", TaskStage.EXECUTOR_COMPLETED);
         }
         return draft;
     }
 
-    private AgentState critiqueRound(Long mediaId, VideoContext context, AgentState draft, ModeProfile profile) {
-        publishStage(mediaId, context.userGoal(), modeOf(profile),
+    private AnalysisResult repairTitleIfBlank(AnalysisResult result) {
+        if (result != null && result.title().isBlank()) {
+            telemetry.incrementCurrent("localTitleRepairs", 1);
+            return new AnalysisResult("视频分析报告", result.conclusions(), result.evidence(),
+                    result.suggestions(), result.sections());
+        }
+        return result;
+    }
+
+    private AgentState critiqueRound(RunToken token, Long mediaId, VideoContext context, AgentState draft, ModeProfile profile) {
+        publishStage(token, mediaId, context.userGoal(), modeOf(profile),
                 "Critic 正在核验目标覆盖与时间戳证据", TaskStage.CRITIC_STARTED);
         AnalysisResult result = draft.result();
         AgentState.CriticResult critique;
@@ -250,13 +678,13 @@ public class AgentLoopService {
             if (critique.passed()) telemetry.incrementCurrent("criticPassed", 1);
         }
         return new AgentState(context.userGoal(), draft.plan(), result, critique, draft.round(),
-                draft.decisions(), draft.segmentIndices());
+                draft.decisions(), draft.segmentIndices(), draft.meta());
     }
 
     private void validateContext(VideoContext context) {
         if (context == null || context.userGoal() == null || context.userGoal().isBlank()
                 || context.segments() == null || context.segments().isEmpty()
-                || context.segments().stream().anyMatch(java.util.Objects::isNull)) {
+                || context.segments().stream().anyMatch(Objects::isNull)) {
             throw new IllegalArgumentException("Agent 需要目标和至少一个视频片段");
         }
     }
@@ -380,8 +808,13 @@ public class AgentLoopService {
                 critique.requiredTimestamps(), critique.issueType());
     }
 
-    private AgentState decide(Long mediaId, VideoContext full, VideoContext selected,
-                              AgentState state, ModeProfile profile) {
+    private AgentState decide(RunToken token,
+                              Long mediaId,
+                              Long retrievalMediaId,
+                              VideoContext full,
+                              VideoContext selected,
+                              AgentState state,
+                              ModeProfile profile) {
         boolean valid = isResultValid(state.result(), profile);
         var issue = CriticRetryPolicy.identify(state.result(), state.critique(), valid);
         var reason = issue.reason();
@@ -400,7 +833,7 @@ public class AgentLoopService {
             var seen = new HashSet<>(currentIds);
             state.decisions().forEach(d -> seen.addAll(d.selectedIds()));
             if (!seen.containsAll(EvidenceSelection.ids(full, full))) {
-                next = refresh(mediaId, full, selected, state, reason, seen);
+                next = refresh(retrievalMediaId, full, selected, state, reason, seen);
                 AgentExecutionBudget.check("Evidence refresh");
                 addedIds = EvidenceSelection.ids(full, next).stream().filter(id -> !seen.contains(id)).toList();
             }
@@ -409,14 +842,14 @@ public class AgentLoopService {
                 stop = "NO_NEW_EVIDENCE";
                 action = reason == Reason.CONFLICT ? "KEEP_CONFLICT" : "MARK_UNKNOWN";
             } else {
-                publishStage(mediaId, full.userGoal(), modeOf(profile),
+                publishStage(token, mediaId, full.userGoal(), modeOf(profile),
                         "已按 Critic 反馈补充定向证据", TaskStage.EVIDENCE_REFRESHED);
             }
         } else if (issue.repeated(state.decisions())) {
             action = "STOP";
             stop = valid ? "REPEATED_ISSUE" : "INVALID_STRUCTURE";
         } else if (reason == Reason.MISSING_GOAL) {
-            plan = revisePlanForRetry(mediaId, selected, plan, state.critique(), profile);
+            plan = revisePlanForRetry(token, mediaId, selected, plan, state.critique(), profile);
             AgentExecutionBudget.check("Replanner");
         } else {
             telemetry.incrementCurrent("criticRewriteOnlyRetries", 1);
@@ -427,27 +860,60 @@ public class AgentLoopService {
         List<AgentState.Decision> history = new ArrayList<>(state.decisions());
         history.add(decision);
         telemetry.decision(decision);
+        // 保留 state.meta() 中的本轮 draftIndices 与 draftVersion；segmentIndices 更新为下一轮 Executor 的选段。
         AgentState updated = new AgentState(state.goal(), plan, state.result(), state.critique(),
-                state.round(), history, indices(full, next));
-        if (mediaId != null) {
+                state.round(), history, indices(full, next), state.meta());
+        if (token != null) {
+            long expectedVersion = state.meta() != null ? state.meta().draftVersion() : state.round();
+            AnalysisRunRecord saved = checkpointService.saveCriticState(
+                    token, expectedVersion, updated, telemetry.snapshotCurrent());
+            publishDecisionStage(token, state, stop, valid, profile, saved.seq());
+        } else if (mediaId != null) {
             checkpointService.saveCriticState(mediaId, updated, modeOf(profile));
-            if (state.critique().passed()) {
-                publishStage(mediaId, state.goal(), modeOf(profile),
-                        "Critic 校验通过，正在整理结构化结果", TaskStage.CRITIC_PASSED);
-            } else if (stop.isEmpty()) {
-                publishStage(mediaId, state.goal(), modeOf(profile),
-                        "Critic 未通过，正在定向修订", TaskStage.CRITIC_RETRY_REQUIRED);
-            } else if (valid) {
-                publishStage(mediaId, state.goal(), modeOf(profile),
-                        "已停止修订，正在保留核验提示", TaskStage.ANALYSIS_COMPLETED_WITH_WARNINGS);
-            }
+            publishDecisionStage(null, mediaId, state, stop, valid, profile, null);
         }
         return updated;
+    }
+
+    private void publishDecisionStage(RunToken token,
+                                      AgentState state,
+                                      String stop,
+                                      boolean valid,
+                                      ModeProfile profile,
+                                      Long seq) {
+        publishDecisionStage(token, token.mediaId(), state, stop, valid, profile, seq);
+    }
+
+    private void publishDecisionStage(RunToken token,
+                                      Long mediaId,
+                                      AgentState state,
+                                      String stop,
+                                      boolean valid,
+                                      ModeProfile profile,
+                                      Long seq) {
+        if (state.critique().passed()) {
+            publishStageWithSeq(token, mediaId, state.goal(), modeOf(profile),
+                    "Critic 校验通过，正在整理结构化结果", TaskStage.CRITIC_PASSED, seq);
+        } else if (stop.isEmpty()) {
+            publishStageWithSeq(token, mediaId, state.goal(), modeOf(profile),
+                    "Critic 未通过，正在定向修订", TaskStage.CRITIC_RETRY_REQUIRED, seq);
+        } else if (valid) {
+            publishStageWithSeq(token, mediaId, state.goal(), modeOf(profile),
+                    "已停止修订，正在保留核验提示", TaskStage.ANALYSIS_COMPLETED_WITH_WARNINGS, seq);
+        }
     }
 
     private AgentState.Decision snapshot(int round, String reason, String action, String stop,
                                          List<Integer> claims, String digest,
                                          List<String> selectedIds, List<String> addedIds) {
+        return snapshotWithCaps(round, reason, action, stop, claims, digest, selectedIds, addedIds,
+                maxRounds, maxEstimatedTokens, maxEstimatedCost);
+    }
+
+    private AgentState.Decision snapshotWithCaps(int round, String reason, String action, String stop,
+                                                 List<Integer> claims, String digest,
+                                                 List<String> selectedIds, List<String> addedIds,
+                                                 int roundCap, long tokenCap, double costCap) {
         var usage = telemetry.currentUsage();
         long remainingMs;
         try {
@@ -456,8 +922,8 @@ public class AgentLoopService {
             remainingMs = 0;
         }
         return new AgentState.Decision(round, reason, action, stop, claims, digest, selectedIds, addedIds,
-                Math.max(0, maxRounds - round), remainingMs, Math.max(0, maxEstimatedTokens - usage.estimatedTokens()),
-                maxEstimatedCost > 0 ? Math.max(0, maxEstimatedCost - usage.estimatedCost()) : null,
+                Math.max(0, roundCap - round), remainingMs, Math.max(0, tokenCap - usage.estimatedTokens()),
+                costCap > 0 ? Math.max(0, costCap - usage.estimatedCost()) : null,
                 telemetry.currentModelUsage().calls());
     }
 
@@ -491,7 +957,8 @@ public class AgentLoopService {
         return longVideoContextService.withinBudget(full, new ArrayList<>(candidates));
     }
 
-    private AgentState.AgentPlan revisePlanForRetry(Long mediaId,
+    private AgentState.AgentPlan revisePlanForRetry(RunToken token,
+                                                    Long mediaId,
                                                     VideoContext context,
                                                     AgentState.AgentPlan currentPlan,
                                                     AgentState.CriticResult critique,
@@ -510,7 +977,11 @@ public class AgentLoopService {
             revisedPlan = new AgentState.AgentPlan(currentPlan.understoodGoal(),
                     tasks.stream().limit(MAX_PLAN_TASKS).toList());
             telemetry.incrementCurrent("planRevisions", 1);
-            if (mediaId != null) {
+            if (token != null) {
+                AnalysisRunRecord saved = checkpointService.savePlanFenced(token, revisedPlan);
+                publishStageWithSeq(token, context.userGoal(), modeOf(profile),
+                        "Planner 根据 Critic 反馈补充了遗漏任务", TaskStage.PLAN_COMPLETED, saved.seq());
+            } else if (mediaId != null) {
                 checkpointService.savePlan(mediaId, context.userGoal(), modeOf(profile), revisedPlan);
                 taskEventService.publishAnalysis(mediaId, context.userGoal(), modeOf(profile),
                         TaskStatus.of(TaskStatus.State.PROCESSING, "Planner 根据 Critic 反馈补充了遗漏任务"),
@@ -525,14 +996,37 @@ public class AgentLoopService {
         }
     }
 
-    private void publishStage(Long mediaId,
+    private void publishStage(RunToken token,
+                              Long mediaId,
                               String goal,
                               AnalysisMode mode,
                               String message,
                               TaskStage stage) {
+        publishStageWithSeq(token, mediaId, goal, mode, message, stage, null);
+    }
+
+    private void publishStageWithSeq(RunToken token,
+                                     String goal,
+                                     AnalysisMode mode,
+                                     String message,
+                                     TaskStage stage,
+                                     Long seq) {
+        publishStageWithSeq(token, token.mediaId(), goal, mode, message, stage, seq);
+    }
+
+    private void publishStageWithSeq(RunToken token,
+                                     Long mediaId,
+                                     String goal,
+                                     AnalysisMode mode,
+                                     String message,
+                                     TaskStage stage,
+                                     Long seq) {
         if (mediaId == null) return;
-        taskEventService.publishAnalysis(mediaId, goal, mode,
-                TaskStatus.of(TaskStatus.State.PROCESSING, message), stage);
+        TaskStatus status = TaskStatus.of(TaskStatus.State.PROCESSING, message);
+        if (token != null) {
+            status = status.withMeta(stage, token.messageId(), token.revisionId(), seq);
+        }
+        taskEventService.publishAnalysis(mediaId, goal, mode, status, stage);
     }
 
     private List<String> missingSectionKeys(AnalysisResult result, ModeProfile profile) {
@@ -559,6 +1053,27 @@ public class AgentLoopService {
             reason = "Agent 达到最大 Token 预算 " + maxEstimatedTokens;
         } else if (maxEstimatedCost > 0 && usage.estimatedCost() >= maxEstimatedCost) {
             reason = "Agent 达到最大成本预算 " + maxEstimatedCost;
+        }
+        if (reason == null) return;
+        telemetry.incrementCurrent("budgetTerminations", 1);
+        throw new BudgetExceededException(stage + " 已停止：" + reason);
+    }
+
+    private static final Set<String> MODEL_CALL_STAGES = Set.of(
+            "PLANNER", "PLANNER_REPAIR", "REPLANNER", "EXECUTOR",
+            "CRITIC", "RETRIEVAL_PLANNER", "CHUNK_SUMMARY", "MODE_ROUTER");
+
+    private void checkExperimentUsage(String stage, ExperimentBudget budget) {
+        AgentTelemetry.BudgetUsage usage = telemetry.currentUsage();
+        long calls = telemetry.currentModelUsage().calls();
+        boolean beforeModelCall = stage != null && MODEL_CALL_STAGES.contains(stage);
+        String reason = null;
+        if ((beforeModelCall && calls >= budget.maxModelCalls()) || calls > budget.maxModelCalls()) {
+            reason = "消融实验达到最大模型调用次数上限 " + budget.maxModelCalls();
+        } else if (usage.estimatedTokens() >= budget.maxEstimatedTokens()) {
+            reason = "消融实验达到最大 Token 预算 " + budget.maxEstimatedTokens();
+        } else if (budget.maxEstimatedCost() > 0 && usage.estimatedCost() >= budget.maxEstimatedCost()) {
+            reason = "消融实验达到最大成本预算 " + budget.maxEstimatedCost();
         }
         if (reason == null) return;
         telemetry.incrementCurrent("budgetTerminations", 1);

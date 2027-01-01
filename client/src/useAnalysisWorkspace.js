@@ -85,6 +85,14 @@ export function useAnalysisWorkspace({
 }) {
   const sidebar = ref(createSidebarState())
   let evidenceRequestVersion = 0
+  let streamVersion = 0
+  let metaController = null
+  const abortMetaRequests = () => {
+    if (metaController) {
+      metaController.abort()
+      metaController = null
+    }
+  }
   const traceStages = computed(() => Object.entries(sidebar.value.trace?.stageDurationMs || {})
     .map(([stage, duration]) => [STAGE_LABELS[stage] || stage, formatDuration(duration)]))
   const renderedMarkdown = computed(() => renderMarkdown(sidebar.value.content))
@@ -113,6 +121,8 @@ export function useAnalysisWorkspace({
       saveModeDraft(sidebar.value.mediaId, sidebar.value.analysisMode)
     }
     evidenceRequestVersion += 1
+    streamVersion += 1
+    abortMetaRequests()
     sidebar.value.visible = false
   }
 
@@ -144,14 +154,20 @@ export function useAnalysisWorkspace({
     includeEvaluation,
     analysisMode = sidebar.value.analysisMode || 'GENERAL'
   ) => {
+    abortMetaRequests()
+    const controller = new AbortController()
+    metaController = controller
     const workspace = sidebar.value
-    const isCurrent = () => sidebar.value === workspace && isCurrentWorkspace(id, 'ai', goal, analysisMode)
+    const isCurrent = () => !controller.signal.aborted
+      && sidebar.value === workspace
+      && isCurrentWorkspace(id, 'ai', goal, analysisMode)
     const params = new URLSearchParams({ id: String(id), goal, mode: analysisMode })
+    const opts = { signal: controller.signal }
     const requests = [
-      apiRequest(`/analysis/agent-plan?${params}`),
-      apiRequest(`/analysis/agent-trace?${params}`)
+      apiRequest(`/analysis/agent-plan?${params}`, opts),
+      apiRequest(`/analysis/agent-trace?${params}`, opts)
     ]
-    if (includeEvaluation) requests.push(apiRequest(`/analysis/agent-evaluation?${params}`))
+    if (includeEvaluation) requests.push(apiRequest(`/analysis/agent-evaluation?${params}`, opts))
 
     const settled = await Promise.allSettled(requests)
     if (!isCurrent()) return
@@ -162,11 +178,24 @@ export function useAnalysisWorkspace({
     if (includeEvaluation && evaluation) workspace.evaluation = evaluation
   }
 
-  const startTaskStream = (id, type, goal = '', analysisMode = 'GENERAL') => {
+  const startTaskStream = (id, type, goal = '', analysisMode = 'GENERAL', initialSeq = null, preferReattach = false) => {
     const resolvedMode = analysisMode || 'GENERAL'
     const scope = type === 'ai' ? analysisScope(goal, resolvedMode) : ''
-    const isCurrentTask = () => isCurrentWorkspace(
-      id, type, type === 'ai' ? goal : null, type === 'ai' ? resolvedMode : null)
+    const streamWorkspace = sidebar.value
+    const streamToken = ++streamVersion
+    let lastSeq = typeof initialSeq === 'number' ? initialSeq : null
+    let streamHandle = null
+    const stopOwnStream = () => {
+      if (streamHandle) {
+        streamHandle.stop()
+      } else {
+        taskStreams.stop(id, type, scope)
+      }
+    }
+    const isCurrentTask = () => sidebar.value === streamWorkspace
+      && streamToken === streamVersion
+      && isCurrentWorkspace(
+        id, type, type === 'ai' ? goal : null, type === 'ai' ? resolvedMode : null)
     const taskLabel = type === 'ai' ? 'AI 分析' : '文字提取'
     const finish = async (result, failed = false) => {
       const watching = sidebar.value.visible && isCurrentTask()
@@ -189,7 +218,8 @@ export function useAnalysisWorkspace({
           : `${taskLabel}完成${suffix}`,
         failed
       )
-      taskStreams.stop(id, type, scope)
+      // 仅停止当前流自身对应的 controller，避免过期异步 finish 误杀同键新启动的流。
+      stopOwnStream()
     }
 
     const params = new URLSearchParams({ id: String(id) })
@@ -201,7 +231,12 @@ export function useAnalysisWorkspace({
       ? `/analysis/analysis-events?${params}`
       : `/analysis/transcription-events?${params}`
 
-    taskStreams.start(id, type, scope, path, async status => {
+    const onEvent = async status => {
+      if (typeof status?.seq === 'number' && lastSeq !== null && status.seq < lastSeq) {
+        return false
+      }
+      if (typeof status?.seq === 'number') lastSeq = status.seq
+
       if (isCurrentTask()) {
         // 收到任何事件都说明连接是通的，先把“重连中”提示撤掉。
         sidebar.value.streamOffline = false
@@ -210,16 +245,33 @@ export function useAnalysisWorkspace({
           sidebar.value.statusMessage = status.message
         }
       }
+      if (status.state === 'NOT_STARTED') {
+        if (isCurrentTask()) {
+          sidebar.value.loading = false
+          sidebar.value.statusMessage = ''
+          sidebar.value.streamOffline = false
+          sidebar.value.streamRetry = 0
+          if (type === 'ai') sidebar.value.mode = 'compose'
+        }
+        stopOwnStream()
+        return true
+      }
       if (type === 'ai' && status.stage && isCurrentTask()) {
         await refreshAgentMeta(id, goal, false, resolvedMode)
       }
       if (status.state === 'COMPLETED') {
         await refreshMediaList()
         await finish(status.result || (type === 'ai' ? '分析完成' : ''))
-      } else if (status.state === 'FAILED') {
-        await finish(status.message || '任务执行失败', true)
+        return true
       }
-    }, (error, attempt, terminal = false) => {
+      if (status.state === 'FAILED') {
+        await finish(status.message || '任务执行失败', true)
+        return true
+      }
+      return true
+    }
+
+    const onError = (error, attempt, terminal = false) => {
       // isCurrentTask 保证用户已切换视频或关闭面板时，旧任务的错误不会写到新页面上。
       if (terminal) {
         console.warn('task event stream stopped', error)
@@ -227,14 +279,22 @@ export function useAnalysisWorkspace({
         sidebar.value.streamOffline = false
         sidebar.value.streamRetry = 0
         sidebar.value.loading = false
+        sidebar.value.statusMessage = ''
         sidebar.value.error = error?.message || '任务事件流已断开，请稍后重试'
+        if (type === 'ai' && !sidebar.value.content) sidebar.value.mode = 'compose'
         return
       }
       console.warn('task event stream reconnecting', error)
       if (!isCurrentTask()) return
       sidebar.value.streamOffline = true
       sidebar.value.streamRetry = attempt || 1
-    })
+    }
+
+    if (preferReattach && typeof taskStreams.reattach === 'function') {
+      streamHandle = taskStreams.reattach(id, type, scope, onEvent, onError)
+      if (streamHandle) return
+    }
+    streamHandle = taskStreams.start(id, type, scope, path, onEvent, onError)
   }
 
   const transcribe = async id => {
@@ -250,6 +310,8 @@ export function useAnalysisWorkspace({
       openSidebar('text', panelTitle)
       sidebar.value.mediaId = id
       sidebar.value.statusMessage = '文字提取正在后台继续，进度会自动同步'
+      // 重新挂接最新 streamToken 回调，避免关闭侧边栏后重开因旧 streamVersion 失效而永久转圈。
+      startTaskStream(id, 'text', '', 'GENERAL', null, true)
       return
     }
 
@@ -272,7 +334,7 @@ export function useAnalysisWorkspace({
         if (isCurrentWorkspace(id, 'text') && currentStatus.message) {
           sidebar.value.statusMessage = currentStatus.message
         }
-        startTaskStream(id, 'text')
+        startTaskStream(id, 'text', '', 'GENERAL', currentStatus.seq ?? null, false)
         return
       }
       const response = await apiRequest(`/analysis/transcribe?id=${id}`, { method: 'POST' })
@@ -295,6 +357,7 @@ export function useAnalysisWorkspace({
       sidebar.value.mode = 'result'
       sidebar.value.loading = true
       sidebar.value.statusMessage = '这个目标已有分析在进行，正在接管进度'
+      startTaskStream(id, 'ai', goal, resolvedMode, null, true)
       return
     }
 
@@ -337,6 +400,8 @@ export function useAnalysisWorkspace({
 
   const openAgent = async item => {
     evidenceRequestVersion += 1
+    streamVersion += 1
+    abortMetaRequests()
     const goal = loadGoalDraft(item.id)
     // 恢复上次使用的模式,与 goal 一起构成任务身份;缺省为通用模式。
     const analysisMode = loadModeDraft(item.id)
@@ -372,7 +437,8 @@ export function useAnalysisWorkspace({
         sidebar.value.mode = 'result'
         sidebar.value.loading = true
         sidebar.value.statusMessage = status.message || '正在恢复上一次未完成的分析任务'
-        startTaskStream(item.id, 'ai', goal, analysisMode)
+        // 以 GET 状态快照中的 seq 播种单调序号，拦截早于初始状态的滞后 SSE 帧。
+        startTaskStream(item.id, 'ai', goal, analysisMode, status.seq ?? null, false)
         await refreshAgentMeta(item.id, goal, false, analysisMode)
       } else if (status.state === 'FAILED') {
         sidebar.value.error = status.message || '上次分析未完成，可以重新提交'

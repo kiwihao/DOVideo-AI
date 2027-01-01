@@ -26,6 +26,7 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
@@ -38,6 +39,27 @@ public class DeepSeekUtils {
 
     private static final int MAX_MODEL_ATTEMPTS = 3;
     private static final int MAX_CAUSE_DEPTH = 8;
+    private static final ThreadLocal<Boolean> STRICT_NO_RETRY = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    /**
+     * P1-3 受控消融专用无隐藏重试作用域：关闭 429/5xx/IO 传输重试与二次 JSON 修复调用，
+     * 确保 R0 严格最多 1 次请求、R1 严格最多 2 次请求；不改变默认生产 / P0 行为。
+     */
+    public static AutoCloseable strictNoRetryScope() {
+        Boolean previous = STRICT_NO_RETRY.get();
+        STRICT_NO_RETRY.set(Boolean.TRUE);
+        return () -> {
+            if (Boolean.TRUE.equals(previous)) {
+                STRICT_NO_RETRY.set(Boolean.TRUE);
+            } else {
+                STRICT_NO_RETRY.remove();
+            }
+        };
+    }
+
+    public static boolean isStrictNoRetry() {
+        return Boolean.TRUE.equals(STRICT_NO_RETRY.get());
+    }
     private static final String SYSTEM_POLICY = """
             你是 DoVideoAI 的受控 Video Agent 模型组件，只执行当前请求开头明确指定的
             Planner、检索规划、Executor、Critic、摘要或意图分类职责。
@@ -255,6 +277,33 @@ public class DeepSeekUtils {
         }
     }
 
+    /**
+     * R0 消融基线专用：不经 Planner，直接基于给定的受限 VideoContext 生成结构化产物。
+     * 提示词不含 Plan/PreviousCritique/Draft 字段，保持与 Executor 一致的证据和 JSON 约束。
+     */
+    public AnalysisResult executeDirect(VideoContext context, String modeInstruction) {
+        try {
+            String prompt = """
+                    你是 Video Agent 的 Executor。直接根据用户目标分析 VideoContext 并生成结构化产物。
+                    conclusions 中的每条结论都必须至少绑定一条真实证据。
+                    每条 evidence 的 timestampMs 必须是整数，复制包含引文的实际 VideoContext 片段的 startMs。
+                    content 必须从那个片段中逐字复制一段短引文。语音选 ASR，画面文字选 OCR，每条引文只取单一来源，不拼接两种来源或不同片段。
+                    evidence.claim 必须从 conclusions 中逐字复制被该引文支持的那条结论。不得把字段名、格式说明或占位文字当作值。
+                    不得使用视频上下文之外的事实。
+
+                    只返回 JSON 对象。title 是字符串，conclusions 和 suggestions 是字符串数组。
+                    evidence 是对象数组，每个对象包含 timestampMs（整数）、source（ASR 或 OCR）、content（字符串）、claim（字符串）。
+
+                    VideoContext:
+                    """ + objectMapper.writeValueAsString(context)
+                    + executeSuffix(modeInstruction);
+            return structuredChat("EXECUTOR", prompt, AnalysisResult.class);
+        } catch (Exception e) {
+            AgentExecutionBudget.rethrowIfExhausted(e);
+            throw new IllegalStateException("Agent 直接执行失败", e);
+        }
+    }
+
     /** 兼容旧调用方:无模式指令 = 通用执行,prompt 与引入模式前逐字节一致。 */
     public AnalysisResult execute(VideoContext context,
                                   AgentState.AgentPlan plan,
@@ -413,6 +462,9 @@ public class DeepSeekUtils {
         try {
             return parseJson(response, type);
         } catch (Exception e) {
+            if (isStrictNoRetry()) {
+                throw e;
+            }
             AgentExecutionBudget.check(stage);
             telemetry.incrementCurrent("structuredOutputRetries", 1);
             return parseJson(chat(stage, prompt + "\n请严格返回合法 JSON，不要添加解释或代码块。"), type);
@@ -422,25 +474,24 @@ public class DeepSeekUtils {
     private String chat(String stage, String prompt) {
         RuntimeException lastError = null;
         String fullPrompt = SYSTEM_POLICY + "\n" + prompt;
-        for (int attempt = 0; attempt < MAX_MODEL_ATTEMPTS; attempt++) {
+        int maxAttempts = isStrictNoRetry() ? 1 : MAX_MODEL_ATTEMPTS;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
             AgentExecutionBudget.check(stage);
             long started = System.nanoTime();
             try {
-                String response = responseText(invokeModel(stage, prompt, fullPrompt));
+                String response = invokeAndRecord(stage, prompt, fullPrompt, started);
                 if (response == null || response.isBlank()) {
                     throw new RetriableException("模型返回空响应");
                 }
-                telemetry.modelCall(stage, fullPrompt, response,
-                        inputPricePerMillion, outputPricePerMillion, started);
                 return response;
             } catch (RuntimeException e) {
                 AgentExecutionBudget.rethrowIfExhausted(e);
                 AgentExecutionBudget.check(stage);
                 lastError = e;
-                boolean retriable = isRetriableModelFailure(e);
-                if (!retriable || attempt == MAX_MODEL_ATTEMPTS - 1) {
+                boolean retriable = !isStrictNoRetry() && isRetriableModelFailure(e);
+                if (!retriable || attempt == maxAttempts - 1) {
                     telemetry.failCurrentStage(stage, started);
-                    if (!retriable) {
+                    if (!isRetriableModelFailure(e)) {
                         throw new IllegalArgumentException("模型请求不可重试", e);
                     }
                     break;
@@ -459,9 +510,13 @@ public class DeepSeekUtils {
         return model.chat(system, user);
     }
 
-    private ChatResponse invokeModel(String stage, String prompt, String fullPrompt) {
+    private String invokeAndRecord(String stage, String prompt, String fullPrompt, long stageStartedNanos) {
         long remainingBudgetMs = AgentExecutionBudget.remainingMillis();
         long timeoutMs = Math.min(modelTimeoutMs, remainingBudgetMs);
+        String requestId = UUID.randomUUID().toString();
+        long requestStartedNanos = System.nanoTime();
+        // 先于外发请求落盘 START（fail-closed）；DB 异常时绝不调用外部模型。
+        telemetry.recordModelRequestStart(stage, requestId);
         Future<ChatResponse> future;
         var providerStarted = new AtomicBoolean();
         try {
@@ -471,13 +526,20 @@ public class DeepSeekUtils {
             });
         } catch (RejectedExecutionException e) {
             telemetry.incrementCurrent("modelCallRejected", 1);
+            telemetry.recordModelRequestFailed(stage, requestId, "REJECTED", false,
+                    fullPrompt, inputPricePerMillion,
+                    (System.nanoTime() - requestStartedNanos) / 1_000_000L);
             throw new RetriableException("模型调用线程池繁忙", e);
         }
         ChatResponse reply = null;
+        String outcome = "FAILED";
         try {
             reply = future.get(timeoutMs, TimeUnit.MILLISECONDS);
-            return reply;
+            String response = responseText(reply);
+            outcome = (response != null && !response.isBlank()) ? "SUCCESS" : "EMPTY_RESPONSE";
+            return response;
         } catch (TimeoutException e) {
+            outcome = "TIMEOUT";
             future.cancel(true);
             if (remainingBudgetMs <= modelTimeoutMs) {
                 throw new AgentExecutionBudget.DeadlineExceededException(
@@ -485,6 +547,7 @@ public class DeepSeekUtils {
             }
             throw new RetriableException("模型调用超时", e);
         } catch (InterruptedException e) {
+            outcome = "INTERRUPTED";
             future.cancel(true);
             Thread.currentThread().interrupt();
             throw new IllegalStateException("模型调用被中断", e);
@@ -493,9 +556,18 @@ public class DeepSeekUtils {
             if (cause instanceof RuntimeException runtimeException) throw runtimeException;
             throw new IllegalStateException("模型调用失败", cause);
         } finally {
+            long elapsedMs = (System.nanoTime() - requestStartedNanos) / 1_000_000L;
             String response = responseText(reply);
-            if (providerStarted.get() && (response == null || response.isBlank())) {
-                telemetry.modelAttemptFailed(fullPrompt, inputPricePerMillion);
+            if ("SUCCESS".equals(outcome) && response != null && !response.isBlank()) {
+                // 将 SUCCESS 终态与模型调用/Token 估算用量在同一次持久写入中原子落盘。
+                telemetry.recordModelRequestSucceeded(
+                        stage, requestId, fullPrompt, response,
+                        inputPricePerMillion, outputPricePerMillion,
+                        stageStartedNanos, elapsedMs);
+            } else {
+                telemetry.recordModelRequestFailed(
+                        stage, requestId, outcome, providerStarted.get(),
+                        fullPrompt, inputPricePerMillion, elapsedMs);
             }
             observeAttempt(stage, SYSTEM_POLICY, prompt, reply);
         }

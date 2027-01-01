@@ -3,14 +3,16 @@ package com.example.server.service;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.example.server.dto.AnalysisMode;
 import com.example.server.dto.AnalysisTaskMsg;
-import com.example.server.dto.TaskStatus;
 import com.example.server.dto.TaskStage;
+import com.example.server.dto.TaskStatus;
 import com.example.server.entity.FailedAnalysisTask;
 import com.example.server.mapper.FailedAnalysisTaskMapper;
 import com.example.server.utils.AnalysisTaskKeys;
+import com.example.server.utils.RedisCompareOps;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -19,6 +21,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 @Service
@@ -26,6 +29,7 @@ public class FailedAnalysisTaskService {
 
     private static final Logger log = LoggerFactory.getLogger(FailedAnalysisTaskService.class);
     private static final Duration ACTIVE_TTL = Duration.ofHours(6);
+    private static final long DEFAULT_RECOVERY_DELAY_MS = Duration.ofSeconds(45).toMillis();
     private static final String STATUS_FAILED = "FAILED";
     private static final String STATUS_REQUEUED = "REQUEUED";
     /** 毒消息可能连 mediaId 都没有，用哨兵值占位，保证台账可写、管理台可见。 */
@@ -41,26 +45,44 @@ public class FailedAnalysisTaskService {
     private final RocketMQTemplate rocketMQTemplate;
     private final StringRedisTemplate redisTemplate;
     private final TaskEventService taskEventService;
+    private final AgentCheckpointService checkpointService;
+    private final MediaService mediaService;
     private final String analysisTopic;
+    private final long recoveryDelayMs;
 
     public FailedAnalysisTaskService(FailedAnalysisTaskMapper taskMapper,
                                      RocketMQTemplate rocketMQTemplate,
                                      StringRedisTemplate redisTemplate,
                                      TaskEventService taskEventService,
-                                     @Value("${rocketmq.topic.video-analysis:video-analysis-topic}")
                                      String analysisTopic) {
+        this(taskMapper, rocketMQTemplate, redisTemplate, taskEventService, null, null,
+                analysisTopic, DEFAULT_RECOVERY_DELAY_MS);
+    }
+
+    @Autowired
+    public FailedAnalysisTaskService(FailedAnalysisTaskMapper taskMapper,
+                                     RocketMQTemplate rocketMQTemplate,
+                                     StringRedisTemplate redisTemplate,
+                                     TaskEventService taskEventService,
+                                     @Autowired(required = false) AgentCheckpointService checkpointService,
+                                     @Autowired(required = false) MediaService mediaService,
+                                     @Value("${rocketmq.topic.video-analysis:video-analysis-topic}")
+                                     String analysisTopic,
+                                     @Value("${analysis.recovery.delay-ms:45000}")
+                                     long recoveryDelayMs) {
         this.taskMapper = taskMapper;
         this.rocketMQTemplate = rocketMQTemplate;
         this.redisTemplate = redisTemplate;
         this.taskEventService = taskEventService;
+        this.checkpointService = checkpointService;
+        this.mediaService = mediaService;
         this.analysisTopic = analysisTopic;
+        this.recoveryDelayMs = Math.max(1_000L, recoveryDelayMs);
     }
 
-    public void record(AnalysisTaskMsg message, long attempts, Throwable error) {
+    public Long record(AnalysisTaskMsg message, long attempts, Throwable error) {
         Throwable root = rootCause(error);
         FailedAnalysisTask task = new FailedAnalysisTask();
-        // 台账各列都是 NOT NULL，而毒消息恰恰可能缺字段、或 goal 超过列宽。
-        // 这里补占位值并按列宽截断：写台账本身失败的话，失败任务就彻底没有排查抓手了。
         task.setMediaId(message.getMediaId() == null ? UNKNOWN_MEDIA_ID : message.getMediaId());
         task.setAction(column(message.getAction(), "UNKNOWN", 32));
         task.setMode(AnalysisMode.fromNullable(message.getMode()).name());
@@ -73,16 +95,15 @@ public class FailedAnalysisTaskService {
         task.setCreatedAt(LocalDateTime.now());
         task.setUpdatedAt(LocalDateTime.now());
         taskMapper.insert(task);
+        return task.getId();
     }
 
-    /** 判断台账记录是否由毒消息占位生成——这类记录没有可用于重投的原始参数。 */
     private boolean isPlaceholderRecord(FailedAnalysisTask task) {
         return task.getMediaId() == null
                 || task.getMediaId() == UNKNOWN_MEDIA_ID
                 || !AnalysisTaskMsg.isSupportedAction(task.getAction());
     }
 
-    /** 补齐 NOT NULL 列并截断到列宽，避免台账写入因缺字段或超长而失败。 */
     private String column(String value, String fallback, int maxLength) {
         String text = value == null || value.isBlank() ? fallback : value;
         return text.length() <= maxLength ? text : text.substring(0, maxLength);
@@ -100,36 +121,71 @@ public class FailedAnalysisTaskService {
         if (!STATUS_FAILED.equals(task.getStatus())) {
             throw new IllegalArgumentException("该失败任务已经重放");
         }
-        // 毒消息台账里的字段是占位值，原样重投必然再次被判为非法消息，
-        // 而记录会因此被置成 REQUEUED 再也无法重放。这里直接拒绝并保留 FAILED 状态。
         if (isPlaceholderRecord(task)) {
             throw new IllegalArgumentException("该记录来自非法任务消息，缺少可重放的原始参数");
         }
 
         AnalysisMode mode = AnalysisMode.fromNullable(task.getMode());
-        String contentHash = AnalysisTaskKeys.normalizeContentHash(task.getMediaId(), task.getContentHash());
+        String storedHash = mediaService != null ? mediaService.contentHash(task.getMediaId()) : null;
+        String canonicalHash = AnalysisTaskKeys.normalizeContentHash(
+                task.getMediaId(), storedHash != null && !storedHash.isBlank() ? storedHash : task.getContentHash());
         String goalDigest = AnalysisTaskKeys.goalDigest(task.getUserGoal(), mode);
-        String activeKey = AnalysisTaskKeys.active(contentHash, goalDigest);
-        Boolean accepted = redisTemplate.opsForValue().setIfAbsent(
-                activeKey, String.valueOf(task.getMediaId()), ACTIVE_TTL);
-        if (!Boolean.TRUE.equals(accepted)) throw new IllegalArgumentException("相同任务正在处理中");
+        String activeKey = AnalysisTaskKeys.active(canonicalHash, goalDigest);
+        String newMessageId = UUID.randomUUID().toString();
+
+        AnalysisTaskMsg replayMsg;
+        Long seq = null;
+        AgentCheckpointService.ReplayReservation reserved = null;
+        if (checkpointService != null) {
+            reserved = checkpointService.reserveReplay(
+                    id, task.getMediaId(), task.getAction(), task.getUserGoal(), mode,
+                    canonicalHash, newMessageId, System.currentTimeMillis() + recoveryDelayMs);
+            replayMsg = reserved.msg();
+            seq = reserved.run().seq();
+            if (redisTemplate != null) {
+                try {
+                    redisTemplate.opsForValue().set(activeKey, newMessageId, ACTIVE_TTL);
+                } catch (RuntimeException ignored) {
+                }
+            }
+        } else {
+            Boolean accepted = redisTemplate.opsForValue().setIfAbsent(activeKey, newMessageId, ACTIVE_TTL);
+            if (!Boolean.TRUE.equals(accepted)) throw new IllegalArgumentException("相同任务正在处理中");
+            replayMsg = new AnalysisTaskMsg(
+                    task.getMediaId(), task.getAction(), canonicalHash, task.getUserGoal(), mode.name(),
+                    newMessageId, null);
+        }
 
         boolean dispatched = false;
         try {
-            redisTemplate.delete(AnalysisTaskKeys.attempts(contentHash, goalDigest));
-            rocketMQTemplate.convertAndSend(analysisTopic, new AnalysisTaskMsg(
-                    task.getMediaId(), task.getAction(), contentHash, task.getUserGoal(), mode.name()));
+            if (redisTemplate != null) {
+                try {
+                    redisTemplate.delete(AnalysisTaskKeys.attempts(canonicalHash, goalDigest));
+                } catch (RuntimeException ignored) {
+                }
+            }
+            rocketMQTemplate.convertAndSend(analysisTopic, replayMsg);
             dispatched = true;
             task.setStatus(STATUS_REQUEUED);
             task.setUpdatedAt(LocalDateTime.now());
             if (taskMapper.updateById(task) != 1) {
                 throw new IllegalStateException("失败任务重放台账更新失败");
             }
-        } catch (RuntimeException e) {
+        } catch (IllegalArgumentException definite) {
             if (!dispatched) {
-                redisTemplate.delete(activeKey);
+                if (checkpointService != null && reserved != null) {
+                    checkpointService.rollbackUnclaimedReplay(replayMsg, reserved.rollback());
+                }
+                try {
+                    RedisCompareOps.compareDelete(redisTemplate, activeKey, newMessageId);
+                } catch (RuntimeException ignored) {
+                }
+            }
+            throw definite;
+        } catch (RuntimeException e) {
+            if (!dispatched && checkpointService == null) {
+                RedisCompareOps.compareDelete(redisTemplate, activeKey, newMessageId);
             } else {
-                // 消息已发出时保留幂等键，避免台账更新失败诱发重复重放。
                 log.error("failed_analysis_replay_bookkeeping_failed taskId={} mediaId={}",
                         id, task.getMediaId(), e);
             }
@@ -137,9 +193,10 @@ public class FailedAnalysisTaskService {
         }
 
         try {
+            TaskStatus status = TaskStatus.of(TaskStatus.State.QUEUED, "失败任务已由管理员重新入队")
+                    .withMeta(TaskStage.MANUAL_REPLAY, replayMsg.getMessageId(), replayMsg.getRevisionId(), seq);
             taskEventService.publishAnalysis(task.getMediaId(), task.getUserGoal(), mode,
-                    TaskStatus.of(TaskStatus.State.QUEUED, "失败任务已由管理员重新入队"),
-                    TaskStage.MANUAL_REPLAY);
+                    status, TaskStage.MANUAL_REPLAY);
         } catch (RuntimeException eventError) {
             log.warn("failed_analysis_replay_event_failed taskId={} mediaId={}",
                     id, task.getMediaId(), eventError);

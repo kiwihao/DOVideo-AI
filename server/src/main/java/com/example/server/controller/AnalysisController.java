@@ -106,7 +106,7 @@ public class AnalysisController {
         String normalizedGoal = normalizeText(goal, "分析目标");
         AnalysisMode analysisMode = AnalysisMode.fromRequest(mode);
         MediaFile mediaFile = mediaService.requireOwnedMedia(id, userId);
-        if (checkpointService.loadResult(id, normalizedGoal, analysisMode) != null) {
+        if (statusService.snapshot(id, normalizedGoal, analysisMode).state() == TaskStatus.State.COMPLETED) {
             // 已有可复用结果，是“已完成”而非“已受理”，用 200 与异步受理区分开。
             return ResponseEntity.ok(Result.ok());
         }
@@ -210,8 +210,7 @@ public class AnalysisController {
                 TaskEventService.ANALYSIS,
                 normalizedGoal,
                 analysisMode,
-                statusService.current(id, normalizedGoal, analysisMode),
-                statusService.stage(id, normalizedGoal, analysisMode));
+                () -> statusService.snapshot(id, normalizedGoal, analysisMode));
     }
 
     @GetMapping("/agent-evaluation")

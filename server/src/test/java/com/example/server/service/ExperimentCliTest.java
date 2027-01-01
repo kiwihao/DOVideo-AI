@@ -174,4 +174,55 @@ class ExperimentCliTest {
         var error = assertThrows(IllegalArgumentException.class, () -> ExperimentCli.review(input, true, null));
         assertEquals("Live E3 requires the previous base review", error.getMessage());
     }
+
+    @Test void noNetworkDefaultAblationCli(@TempDir Path tmp) throws Exception {
+        var input = tmp.resolve("ablation-in.json");
+        var output = tmp.resolve("ablation-out.json");
+        VideoContext longCtx = new VideoContext("offline://cli-long", "核对最终场地", List.of(
+                new VideoContext.VideoSegment(0, 60_000, "周六上午十点在一号厅路演。", List.of(), List.of()),
+                new VideoContext.VideoSegment(60_000, 120_000, "请提前签到。", List.of(), List.of()),
+                new VideoContext.VideoSegment(120_000, 180_000, "产品演示。", List.of(), List.of()),
+                new VideoContext.VideoSegment(180_000, 240_000, "架构分享。", List.of(), List.of()),
+                new VideoContext.VideoSegment(240_000, 300_000, "场地临时改为三号厅，时间不变。", List.of(), List.of()),
+                new VideoContext.VideoSegment(300_000, 360_000, "活动结束。", List.of(), List.of())));
+        var payload = new AblationRunner.AblationInput(
+                com.example.server.dto.AnalysisMode.GENERAL,
+                List.of(AgentLoopService.AblationArm.R0, AgentLoopService.AblationArm.R1,
+                        AgentLoopService.AblationArm.R2, AgentLoopService.AblationArm.R3),
+                AblationReport.Caps.referenceDefaults(),
+                List.of(new AblationRunner.AblationTask("cli-1", "长片",
+                        com.example.server.dto.AnalysisMode.GENERAL, longCtx, List.of(0, 1), List.of("三号厅"),
+                        new com.example.server.dto.RubricDefinition(
+                                List.of("三号厅"), List.of("确认最终场地"), List.of("最终在一号厅")))));
+        JSON.writeValue(input.toFile(), payload);
+
+        ExperimentCli.main(new String[]{"ablation", input.toString(), output.toString()});
+        var parsed = JSON.readValue(output.toFile(), AblationReport.class);
+        assertEquals(AblationReport.SCHEMA_VERSION, parsed.schemaVersion());
+        assertEquals("SCRIPTED", parsed.executionMode());
+        assertTrue(parsed.calibration().passed());
+        assertEquals(4, parsed.groups().size());
+        assertEquals(0, calls.get(), "Default scripted ablation must make zero HTTP requests");
+    }
+
+    @Test void loopbackOnlyAndNoRedirect() {
+        assertEquals("http://127.0.0.1:18082/v1",
+                LoopbackChatModel.validateLoopbackUrl("P0_BASE_URL", "http://127.0.0.1:18082/v1/"));
+        assertThrows(IllegalArgumentException.class,
+                () -> LoopbackChatModel.validateLoopbackUrl("P0_BASE_URL", "https://api.deepseek.com/v1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> LoopbackChatModel.validateLoopbackUrl("P0_BASE_URL", "http://localhost:18082/v1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> LoopbackChatModel.validateLoopbackUrl("P0_BASE_URL", "http://127.0.0.1:18082/v1?x=1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> LoopbackChatModel.validateLoopbackUrl("P0_BASE_URL", "http://user@127.0.0.1:18082/v1"));
+
+        respond(307, "redirect", 0);
+        var model = new LoopbackChatModel(url, "local", "key", 5_000L, 0.0, 128, true, JSON);
+        var err = assertThrows(dev.langchain4j.exception.NonRetriableException.class,
+                () -> model.chat(dev.langchain4j.data.message.SystemMessage.from("sys"),
+                        dev.langchain4j.data.message.UserMessage.from("hi")));
+        assertTrue(err.getMessage().contains("redirect"));
+        assertEquals(1, calls.get());
+    }
 }

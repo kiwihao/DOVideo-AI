@@ -338,6 +338,7 @@
 
           <div v-else>
             <div v-if="sidebar.type === 'ai'">
+              <p v-if="sidebar.error" class="inline-error" role="alert">{{ sidebar.error }}</p>
               <div class="result-actions">
                 <button type="button" @click="startNewAnalysis">更换产物</button>
                 <button type="button" :disabled="!sidebar.content" @click="copyResult">复制结果</button>

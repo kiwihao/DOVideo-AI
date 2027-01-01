@@ -48,12 +48,13 @@ class AiServiceTest {
         when(checkpoints.loadContext(mediaId)).thenReturn(context);
         when(checkpoints.loadResult(mediaId, previousGoal, AnalysisMode.GENERAL))
                 .thenReturn(unverified, criticised, verified);
-        when(loop.run(eq(mediaId), any(VideoContext.class), any(ModeProfile.class))).thenReturn(verified);
+        when(loop.runStateless(eq(mediaId), any(VideoContext.class), any(ModeProfile.class))).thenReturn(verified);
 
         for (int i = 0; i < 3; i++) service.followUp(mediaId, previousGoal, question);
 
         var sent = ArgumentCaptor.forClass(VideoContext.class);
-        verify(loop, times(3)).run(eq(mediaId), sent.capture(), any(ModeProfile.class));
+        verify(loop, times(3)).runStateless(eq(mediaId), sent.capture(), any(ModeProfile.class));
+        verify(loop, never()).run(anyLong(), any(VideoContext.class), any(ModeProfile.class));
         var followUps = sent.getAllValues();
         assertEquals(question, followUps.get(0).userGoal());
         assertEquals(question, followUps.get(1).userGoal());

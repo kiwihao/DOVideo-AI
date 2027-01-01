@@ -120,6 +120,19 @@ public class OfflineAgentEvaluationRunner implements ApplicationRunner {
         log.info("offline_agent_evaluation_completed summary={} report={}", summary, file.toAbsolutePath());
     }
 
+    /** 复用纯 Java AblationRunner 执行同预算分组消融（R0/R1/R2/R3）与 4 题校准强门禁。 */
+    public AblationReport runAblation(AblationRunner.AblationInput input,
+                                      dev.langchain4j.model.chat.ChatModel generationChatModel,
+                                      dev.langchain4j.model.chat.ChatModel judgeChatModel) throws Exception {
+        byte[] serialized = objectMapper.writeValueAsBytes(input);
+        String datasetHash = DatasetHashes.from(serialized).canonical();
+        return new AblationRunner(objectMapper).execute(
+                input, datasetHash, "SPRING_DELEGATED",
+                generationModel, judgeModel,
+                generationChatModel, judgeChatModel,
+                AblationRunner.CalibrationSource.bundled());
+    }
+
     CaseResult generateAndScore(long taskId, GoldenTask task) {
         long start = System.nanoTime();
         String traceId = telemetry.start(taskId, task.context().userGoal(), task.mode());

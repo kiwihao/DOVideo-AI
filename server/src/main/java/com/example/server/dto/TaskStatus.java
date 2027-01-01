@@ -1,10 +1,25 @@
 package com.example.server.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-public record TaskStatus(State state, String result, String message) {
+@JsonIgnoreProperties(ignoreUnknown = true)
+public record TaskStatus(
+        State state,
+        String result,
+        String message,
+        TaskStage stage,
+        String messageId,
+        String revisionId,
+        Long seq
+) {
+
+    public TaskStatus(State state, String result, String message) {
+        this(state, result, message, null, null, null, null);
+    }
 
     public enum State {
         NOT_STARTED,
@@ -12,6 +27,17 @@ public record TaskStatus(State state, String result, String message) {
         PROCESSING,
         COMPLETED,
         FAILED
+    }
+
+    public TaskStatus withMeta(TaskStage nextStage, String nextMessageId, String nextRevisionId, Long nextSeq) {
+        return new TaskStatus(
+                state,
+                result,
+                message,
+                nextStage != null ? nextStage : stage,
+                nextMessageId != null ? nextMessageId : messageId,
+                nextRevisionId != null ? nextRevisionId : revisionId,
+                nextSeq != null ? nextSeq : seq);
     }
 
     public static TaskStatus of(State state, String message) {

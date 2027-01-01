@@ -263,6 +263,11 @@ $env:P0_REPORT_CONSTRAINED = "true" # 可选，给本地报告启用固定解码
 
 盲评和评分会校验 `output.json` 与 `input.json` 原始字节的 SHA-256。修改输入后用新输出路径复跑。续做 E3 时，只修改 `failed` 和 `manualIds`，并使用已有输入指纹的输出。每个 `context.source` 对应一个匿名 `video`，同一视频只能出现在 DEV 或 HOLDOUT 其中一个分区。
 
+### P1 断点恢复验证与角色消融
+
+- **双 JVM 消费者崩溃恢复验证（0 外部模型调用）**：在 `server` 目录执行 `.\mvnw.cmd test "-Dtest=IsolatedConsumerRestartTest"`，或在仓库根目录运行 `.\scripts\verify-p1-restart.ps1`。验证 Executor 草稿落盘后硬终止重启（固定通过、失败触发二轮重写、Critic 在途强杀、上下文 `ctx1:` 漂移拦截、重复消费与新业务修订隔离），工件输出至 `server/target/p1-restart/`。
+- **同预算角色消融（`R0/R1/R2/R3`）与 4/4 校准门禁**：从仓库根目录运行 `python -B scripts/p1_experiment.py smoke` 执行零网络脚本化消融回归，运行 `python -B scripts/p1_experiment.py ceilings --tasks 20` 查看请求硬上限。详细验证口径、SSE 重连边界与本机真实模型预算预案见 [P1 验证报告](docs/p1-verification.md) 与 [P1 学习与面试](docs/P1-学习与面试.md)。
+
 ### 常见问题
 
 | 现象 | 处理方式 |

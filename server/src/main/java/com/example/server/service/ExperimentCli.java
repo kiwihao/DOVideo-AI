@@ -30,9 +30,9 @@ public final class ExperimentCli {
 
     public static void main(String[] args) throws Exception {
         if (args.length < 3 || args.length > 5) throw new IllegalArgumentException(
-                "review|report|ingest input.json output.json [--live [previous-review.json]]");
+                "review|report|ingest|ablation input.json output.json [--live [previous-review.json]]");
         String command = args[0];
-        if (!List.of("review", "report", "ingest").contains(command)) {
+        if (!List.of("review", "report", "ingest", "ablation").contains(command)) {
             throw new IllegalArgumentException("Unknown command");
         }
         Path input;
@@ -46,8 +46,10 @@ public final class ExperimentCli {
             throw failure("arguments", e);
         }
         boolean live = args.length >= 4 && args[3].equals("--live");
-        if ((!live && args.length > 3) || (!command.equals("review") && (!live || previous != null))) {
-            throw new IllegalArgumentException("report/ingest require explicit --live");
+        if ((!live && args.length > 3)
+                || ((command.equals("report") || command.equals("ingest")) && (!live || previous != null))
+                || (command.equals("ablation") && previous != null)) {
+            throw new IllegalArgumentException("report/ingest require explicit --live; ablation takes optional --live only");
         }
         if (Files.exists(output)) throw new IllegalArgumentException("Use a new output path");
         String stage = command;
@@ -56,13 +58,21 @@ public final class ExperimentCli {
                 LocalVideoExperiment.ingest(input, output);
                 return;
             }
-            Object result = command.equals("review")
-                    ? review(input, live, previous) : LocalVideoExperiment.report(input);
+            Object result = switch (command) {
+                case "review" -> review(input, live, previous);
+                case "ablation" -> ablation(input, live);
+                default -> LocalVideoExperiment.report(input);
+            };
             stage += "-output";
             writeResult(output, result);
         } catch (Exception e) {
             throw failure(stage, e);
         }
+    }
+
+    static AblationReport ablation(Path input, boolean live) throws Exception {
+        AblationRunner runner = new AblationRunner(JSON);
+        return live ? runner.runLocalLive(input) : runner.runScripted(input);
     }
 
     private static IllegalArgumentException failure(String stage, Exception error) {

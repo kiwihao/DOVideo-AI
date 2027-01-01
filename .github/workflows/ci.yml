@@ -27,11 +27,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim fonts-noto-cjk
       - run: ./mvnw test
-      - name: Validate claim evaluation and blind scoring
+      - name: Validate claim evaluation, blind scoring, and P1 ablation smoke
         working-directory: .
         run: |
           python3 -B -m unittest discover -s scripts -p 'test_p0_*.py' -v
           python3 -B scripts/p0_experiment.py smoke
+          python3 -B -m unittest discover -s scripts -p 'test_p1_*.py' -v
+          python3 -B scripts/p1_experiment.py smoke
 
   frontend:
     runs-on: ubuntu-latest

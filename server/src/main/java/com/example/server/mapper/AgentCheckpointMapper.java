@@ -6,16 +6,36 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
+import java.util.List;
+
 @Mapper
 public interface AgentCheckpointMapper {
+
+    record CheckpointRow(Long mediaId, String checkpointKey, String stage, String payload) { }
 
     @Select("SELECT payload FROM agent_checkpoints WHERE media_id = #{mediaId} AND checkpoint_key = #{checkpointKey}")
     String findPayload(@Param("mediaId") Long mediaId,
                        @Param("checkpointKey") String checkpointKey);
 
+    @Select("SELECT payload FROM agent_checkpoints WHERE media_id = #{mediaId} AND checkpoint_key = #{checkpointKey} FOR UPDATE")
+    String findPayloadForUpdate(@Param("mediaId") Long mediaId,
+                                @Param("checkpointKey") String checkpointKey);
+
     @Select("SELECT stage FROM agent_checkpoints WHERE media_id = #{mediaId} AND checkpoint_key = #{checkpointKey}")
     String findStage(@Param("mediaId") Long mediaId,
                      @Param("checkpointKey") String checkpointKey);
+
+    @Select("SELECT media_id AS mediaId, checkpoint_key AS checkpointKey, stage, payload FROM agent_checkpoints WHERE checkpoint_key LIKE CONCAT(#{prefix}, '%')")
+    List<CheckpointRow> findByKeyPrefix(@Param("prefix") String prefix);
+
+    @Insert("""
+            INSERT IGNORE INTO agent_checkpoints(media_id, checkpoint_key, stage, payload)
+            VALUES(#{mediaId}, #{checkpointKey}, #{stage}, #{payload})
+            """)
+    int insertIfAbsent(@Param("mediaId") Long mediaId,
+                       @Param("checkpointKey") String checkpointKey,
+                       @Param("stage") String stage,
+                       @Param("payload") String payload);
 
     @Insert("""
             INSERT INTO agent_checkpoints(media_id, checkpoint_key, stage, payload)

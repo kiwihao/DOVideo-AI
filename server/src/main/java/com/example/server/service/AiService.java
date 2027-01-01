@@ -3,14 +3,18 @@ package com.example.server.service;
 import com.example.server.dto.AgentFeedback;
 import com.example.server.dto.AgentState;
 import com.example.server.dto.AnalysisMode;
-import com.example.server.dto.TaskStatus;
+import com.example.server.dto.AnalysisRunRecord;
+import com.example.server.dto.AnalysisRunRecord.RunToken;
+import com.example.server.dto.AnalysisTaskMsg;
 import com.example.server.dto.TaskStage;
+import com.example.server.dto.TaskStatus;
 import com.example.server.dto.VideoContext;
 import com.example.server.dto.VideoEvidenceHit;
 import com.example.server.entity.MediaFile;
 import com.example.server.mapper.MediaFileMapper;
 import com.example.server.service.mode.ModeRegistry;
 import com.example.server.utils.AnalysisTaskKeys;
+import com.example.server.utils.RedisCompareOps;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.slf4j.Logger;
@@ -20,6 +24,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 /** 视频分析的应用层入口，负责串起上下文构建、AgentLoop 和结果落库。 */
@@ -34,6 +39,7 @@ public class AiService {
     private static final long CONTEXT_LOCK_WAIT_SECONDS = 300;
     /** 内容级归属索引的有效期，与结果复用键保持同一量级。 */
     private static final Duration CONTEXT_OWNER_TTL = Duration.ofDays(7);
+    private static final Duration COMPLETED_TTL = Duration.ofDays(7);
 
     private final MediaFileMapper mediaFileMapper;
     private final VideoContextService videoContextService;
@@ -85,8 +91,6 @@ public class AiService {
         TaskStage currentStage = TaskStage.VIDEO_CONTEXT;
 
         try {
-            // Checkpoint 键 = (mediaId, goalDigest(goal, mode)):不同模式的同一目标互不串键,
-            // 因此这里带 mode 读取,不会误取别的模式已完成的结果。
             AgentState agentState = checkpointService.loadResult(mediaId, userGoal, resolvedMode);
             if (agentState != null && agentState.result() != null) {
                 persistResult(mediaFile, agentState);
@@ -94,7 +98,7 @@ public class AiService {
                 return;
             }
 
-            VideoContext videoContext = resolveContext(mediaFile, userGoal, traceId, resolvedMode);
+            VideoContext videoContext = resolveContext(mediaFile, userGoal, traceId, resolvedMode, false);
             mediaFile.setTranscriptText(videoContext.transcriptText());
             currentStage = TaskStage.AGENT_LOOP;
             taskEventService.publishAnalysis(mediaId, userGoal, resolvedMode,
@@ -132,17 +136,274 @@ public class AiService {
     }
 
     /**
-     * 解析视频上下文（ASR + 关键帧 OCR）。
-     *
-     * <p>ASR/OCR 是只取决于视频内容的确定性预处理，与用户目标无关，因此按内容级（contentHash）
-     * 复用：同一个视频换个分析目标、或被不同用户重复上传，都不该再烧一遍算力与第三方额度。
-     * 复用顺序为：本 mediaId 检查点 → 内容级检查点 → 加内容锁后真正构建。
+     * P1-1 围栏执行入口：在消费者完成 DB claim 后调用。
+     * 先恢复持久化 Trace，再从 DB 真源校验/加载上下文并进入 AgentLoop，最后通过单一事务 finalizer
+     * 原子提交最终结果、媒体摘要、运行头终态与修订清理。
      */
+    public AnalysisRunRecord asyncAnalyze(RunToken token, AnalysisTaskMsg msg) {
+        Long mediaId = token.mediaId();
+        String userGoal = token.goal();
+        AnalysisMode resolvedMode = token.mode();
+        MediaFile mediaFile = mediaFileMapper.selectById(mediaId);
+        if (mediaFile == null) throw new IllegalArgumentException("media does not exist: " + mediaId);
+
+        String traceId = telemetry.openOrResume(token);
+        telemetry.bind(traceId);
+        TaskStage currentStage = TaskStage.VIDEO_CONTEXT;
+
+        try {
+            // 1. 优先从 MySQL 真源原子加载本任务恢复快照：先本地结果、再本地在途草稿，最后才考虑跨媒体复用。
+            AgentCheckpointService.ResumeSnapshot resume = checkpointService.loadForResume(token);
+            if (!msg.isRevision()) {
+                AgentState existing = resume.result();
+                if (existing != null && existing.result() != null) {
+                    telemetry.increment(traceId, "checkpointHits", 1);
+                    telemetry.markAttemptFinished("COMPLETED");
+                    return checkpointService.finish(
+                            token,
+                            existing,
+                            telemetry.snapshotCurrent(),
+                            state -> persistResultInTx(mediaFile, state),
+                            () -> afterCommittedFinish(mediaFile, token, msg, existing));
+                }
+            }
+
+            // 2. 若已存在本地草稿：必须在重建/复用上下文之前检查 DB 真源上下文，
+            //    缺失时立即拒绝为 CONTEXT_CHANGED（零 ASR/零模型调用/绝不静默重建）。
+            AgentState savedDraft = resume.criticState();
+            VideoContext videoContext;
+            if (savedDraft != null && savedDraft.result() != null) {
+                VideoContext dbContext = resume.context();
+                if (dbContext == null) {
+                    String expectedVersion = savedDraft.meta() == null ? "UNKNOWN" : savedDraft.meta().contextVersion();
+                    telemetry.recordRejection(token, TaskStage.CONTEXT_CHANGED, "CONTEXT_CHANGED",
+                            savedDraft.round(),
+                            savedDraft.meta() == null ? null : savedDraft.meta().draftVersion(),
+                            "expected=" + expectedVersion + " actual=ABSENT");
+                    throw new AgentCheckpointService.ContextChangedException(expectedVersion, "ABSENT");
+                }
+                telemetry.increment(traceId, "contextCheckpointHits", 1);
+                videoContext = new VideoContext(dbContext.source(), userGoal, dbContext.segments());
+            } else {
+                // 3. 仅对无本地结果且无本地草稿的非修订 START，尝试经严格溯源校验的跨媒体复用。
+                if (!msg.isRevision()) {
+                    AnalysisRunRecord reused = tryReuseSharedCompleted(token, mediaFile, msg);
+                    if (reused != null) {
+                        telemetry.increment(traceId, "checkpointHits", 1);
+                        telemetry.markAttemptFinished("COMPLETED");
+                        telemetry.flushCurrent(token, reused.stage());
+                        return reused;
+                    }
+                }
+                videoContext = resolveContext(mediaFile, userGoal, traceId, resolvedMode, true);
+            }
+
+            mediaFile.setTranscriptText(videoContext.transcriptText());
+            currentStage = TaskStage.AGENT_LOOP;
+            long agentStarted = System.nanoTime();
+            AgentState agentState;
+            try {
+                agentState = agentLoopService.runWithToken(token, videoContext, modeRegistry.of(resolvedMode));
+                telemetry.stage(traceId, TaskStage.AGENT_LOOP.name(), agentStarted, true);
+            } catch (RuntimeException e) {
+                telemetry.stage(traceId, TaskStage.AGENT_LOOP.name(), agentStarted, false);
+                throw e;
+            }
+            telemetry.markAttemptFinished("COMPLETED");
+            AnalysisRunRecord finished = checkpointService.finish(
+                    token,
+                    agentState,
+                    telemetry.snapshotCurrent(),
+                    state -> persistResultInTx(mediaFile, state),
+                    () -> afterCommittedFinish(mediaFile, token, msg, agentState));
+            log.info("agent_analysis_completed traceId={} mediaId={} messageId={} rounds={}",
+                    traceId, mediaId, token.messageId(), agentState.round());
+            return finished;
+        } catch (AgentCheckpointService.StaleFenceException
+                 | AgentCheckpointService.CriticCasException e) {
+            telemetry.markAttemptFinished("FENCED_OUT");
+            log.warn("agent_analysis_fenced_out traceId={} mediaId={} messageId={} errorType={}",
+                    traceId, mediaId, token.messageId(), e.getClass().getSimpleName());
+            throw e;
+        } catch (AgentCheckpointService.ContextChangedException e) {
+            telemetry.markAttemptFinished("FAILED");
+            flushTraceBestEffort(token, TaskStage.CONTEXT_CHANGED);
+            log.warn("agent_analysis_stopped traceId={} mediaId={} messageId={} stage={} errorType={}",
+                    traceId, mediaId, token.messageId(), currentStage, e.getClass().getSimpleName());
+            throw e;
+        } catch (AgentCheckpointService.UnverifiedDraftException e) {
+            telemetry.markAttemptFinished("FAILED");
+            flushTraceBestEffort(token, TaskStage.UNVERIFIED_DRAFT);
+            log.warn("agent_analysis_stopped traceId={} mediaId={} messageId={} stage={} errorType={}",
+                    traceId, mediaId, token.messageId(), currentStage, e.getClass().getSimpleName());
+            throw e;
+        } catch (AgentLoopService.BudgetExceededException e) {
+            telemetry.markAttemptFinished("FAILED");
+            flushTraceBestEffort(token, TaskStage.BUDGET_EXHAUSTED);
+            log.warn("agent_analysis_stopped traceId={} mediaId={} messageId={} stage={} errorType={}",
+                    traceId, mediaId, token.messageId(), currentStage, e.getClass().getSimpleName());
+            throw e;
+        } catch (Exception e) {
+            telemetry.markAttemptFinished("FAILED");
+            flushTraceBestEffort(token, currentStage);
+            log.error("agent_analysis_failed traceId={} mediaId={} messageId={} stage={} errorType={}",
+                    traceId, mediaId, token.messageId(), currentStage, e.getClass().getSimpleName());
+            throw new IllegalStateException("AI analysis failed", e);
+        } finally {
+            telemetry.flush(traceId);
+            telemetry.clear();
+        }
+    }
+
+    private AnalysisRunRecord tryReuseSharedCompleted(RunToken token, MediaFile targetMedia, AnalysisTaskMsg msg) {
+        if (redisTemplate == null || msg.isRevision()) return null;
+        String canonicalHash = resolveCanonicalHash(targetMedia.getId(), msg.getContentHash());
+        String completedKey = AnalysisTaskKeys.completed(canonicalHash, token.goalDigest());
+        String completedMediaId;
+        try {
+            completedMediaId = redisTemplate.opsForValue().get(completedKey);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (completedMediaId == null || completedMediaId.isBlank()) return null;
+        Long sourceMediaId;
+        try {
+            sourceMediaId = Long.parseLong(completedMediaId);
+        } catch (NumberFormatException e) {
+            RedisCompareOps.compareDelete(redisTemplate, completedKey, completedMediaId);
+            return null;
+        }
+        if (sourceMediaId.equals(targetMedia.getId())) return null;
+        AnalysisRunRecord reused = reuseResultFenced(token, sourceMediaId, msg);
+        if (reused == null) {
+            RedisCompareOps.compareDelete(redisTemplate, completedKey, completedMediaId);
+        }
+        return reused;
+    }
+
+    private void flushTraceBestEffort(RunToken token, TaskStage stage) {
+        try {
+            telemetry.flushCurrent(token, stage);
+        } catch (RuntimeException ignored) {
+            // 最佳努力落盘，绝不掩盖主流程异常或围栏拦截异常。
+        }
+    }
+
+    /**
+     * 跨媒体复用校验：仅允许复用另一已提交完成的非修订 START 媒体结果，严格校验来源运行头、
+     * 哈希一致性、非修订溯源（meta.revisionId == null）与权威上下文指纹，
+     * 并在单一围栏事务（finishReuse）内同时校验本地无草稿/无冲突上下文后落库。
+     */
+    public AnalysisRunRecord reuseResultFenced(RunToken token,
+                                               Long sourceMediaId,
+                                               AnalysisTaskMsg msg) {
+        if (sourceMediaId == null || sourceMediaId.equals(token.mediaId()) || msg.isRevision()) {
+            return null;
+        }
+        MediaFile targetMedia = mediaFileMapper.selectById(token.mediaId());
+        if (targetMedia == null) throw new IllegalArgumentException("media does not exist: " + token.mediaId());
+
+        String targetHash = resolveCanonicalHash(token.mediaId(), msg.getContentHash());
+        AnalysisRunRecord sourceRun = checkpointService.loadRun(sourceMediaId, token.goal(), token.mode());
+        // 必须存在已提交完成的非修订来源运行头且内容哈希精确一致，拒绝无溯源或修订来源复用。
+        if (sourceRun == null
+                || sourceRun.phase() != AnalysisRunRecord.Phase.COMPLETED
+                || sourceRun.isRevision()) {
+            return null;
+        }
+        String sourceHash = AnalysisTaskKeys.normalizeContentHash(sourceMediaId, sourceRun.canonicalHash());
+        if (!Objects.equals(sourceHash, targetHash)) {
+            return null;
+        }
+        AgentState sourceState = checkpointService.loadResultDb(sourceMediaId, token.goal(), token.mode());
+        VideoContext sourceContext = checkpointService.loadContextDb(sourceMediaId);
+        if (sourceState == null || sourceState.result() == null || sourceContext == null) {
+            return null;
+        }
+        AgentState.DraftMeta sourceMeta = sourceState.meta();
+        if (sourceMeta == null
+                || sourceMeta.revisionId() != null
+                || sourceMeta.contextVersion() == null
+                || !Objects.equals(sourceMeta.contextVersion(), sourceContext.fingerprint())) {
+            return null;
+        }
+
+        VideoContext localized = reusableContext(targetMedia.getFilePath(), sourceContext);
+        List<Integer> draftIndices = sourceMeta.draftIndices().isEmpty()
+                ? sourceState.segmentIndices()
+                : sourceMeta.draftIndices();
+        List<String> draftSelectedIds = sourceMeta.draftSelectedIds();
+        AgentState.DraftMeta reboundMeta = new AgentState.DraftMeta(
+                token.messageId(),
+                null,
+                Math.max(1L, sourceMeta.draftVersion()),
+                localized.fingerprint(),
+                draftIndices,
+                draftSelectedIds);
+        AgentState reboundState = new AgentState(
+                sourceState.goal(),
+                sourceState.plan(),
+                sourceState.result(),
+                sourceState.critique(),
+                sourceState.round(),
+                sourceState.decisions(),
+                sourceState.segmentIndices(),
+                reboundMeta);
+
+        targetMedia.setTranscriptText(localized.transcriptText());
+        return checkpointService.finishReuse(
+                token,
+                localized,
+                reboundState,
+                state -> persistResultInTx(targetMedia, state),
+                () -> afterCommittedFinish(targetMedia, token, msg, reboundState));
+    }
+
+    private String resolveCanonicalHash(Long mediaId, String fallbackHash) {
+        String stored = mediaService == null ? null : mediaService.contentHash(mediaId);
+        String candidate = stored != null && !stored.isBlank() ? stored : fallbackHash;
+        return AnalysisTaskKeys.normalizeContentHash(mediaId, candidate);
+    }
+
+    private boolean isPublishableSharedResult(AgentState finalState, RunToken token) {
+        if (finalState == null || finalState.meta() == null) return false;
+        AgentState.DraftMeta meta = finalState.meta();
+        return meta.revisionId() == null
+                && meta.contextVersion() != null
+                && !meta.contextVersion().isBlank()
+                && Objects.equals(meta.messageId(), token.messageId());
+    }
+
+    private void afterCommittedFinish(MediaFile mediaFile, RunToken token, AnalysisTaskMsg msg, AgentState finalState) {
+        if (mediaService != null) {
+            try {
+                mediaService.invalidateUserList(mediaFile.getUserId());
+            } catch (RuntimeException e) {
+                log.warn("media_list_invalidate_failed mediaId={}", mediaFile.getId(), e);
+            }
+        }
+        // 仅当本次为非修订 START 且产出结果明确归属本次非修订运行时，才写入共享完成缓存键；
+        // 绝不把用户定制修订结果或无溯源结果发布到共享缓存。
+        if (!msg.isRevision() && redisTemplate != null && isPublishableSharedResult(finalState, token)) {
+            try {
+                String canonicalHash = resolveCanonicalHash(mediaFile.getId(), msg.getContentHash());
+                String completedKey = AnalysisTaskKeys.completed(canonicalHash, token.goalDigest());
+                redisTemplate.opsForValue().set(completedKey, String.valueOf(mediaFile.getId()), COMPLETED_TTL);
+            } catch (RuntimeException e) {
+                log.warn("completed_cache_write_failed mediaId={} errorType={}",
+                        mediaFile.getId(), e.getClass().getSimpleName());
+            }
+        }
+    }
+
     private VideoContext resolveContext(MediaFile mediaFile,
                                         String userGoal,
                                         String traceId,
-                                        AnalysisMode mode) {
-        VideoContext checkpoint = checkpointService.loadContext(mediaFile.getId());
+                                        AnalysisMode mode,
+                                        boolean preferDb) {
+        VideoContext checkpoint = preferDb
+                ? checkpointService.loadContextDb(mediaFile.getId())
+                : checkpointService.loadContext(mediaFile.getId());
         if (checkpoint != null) {
             telemetry.increment(traceId, "contextCheckpointHits", 1);
             return new VideoContext(checkpoint.source(), userGoal, checkpoint.segments());
@@ -153,15 +414,13 @@ public class AiService {
         VideoContext reused = reuseContentContext(mediaFile, userGoal, traceId, contentHash);
         if (reused != null) return reused;
 
-        // 同一视频被多个目标同时提交时，只让一个消费者真正跑 ASR/OCR，其余等待后复用。
         RLock contextLock = redissonClient.getLock(AnalysisTaskKeys.contextLock(contentHash));
         boolean locked = false;
         try {
             locked = contextLock.tryLock(CONTEXT_LOCK_WAIT_SECONDS, TimeUnit.SECONDS);
-            // 无论是否抢到锁都要重查，且必须先查自身检查点：同一个 mediaId 换目标并发提交时，
-            // 先完成者登记的归属正是这个 mediaId，只查归属索引会被 "owner == 自己" 判空而漏掉，
-            // 于是又重跑一遍完整 ASR/OCR。
-            VideoContext own = checkpointService.loadContext(mediaFile.getId());
+            VideoContext own = preferDb
+                    ? checkpointService.loadContextDb(mediaFile.getId())
+                    : checkpointService.loadContext(mediaFile.getId());
             if (own != null) {
                 telemetry.increment(traceId, "contextCheckpointHits", 1);
                 return new VideoContext(own.source(), userGoal, own.segments());
@@ -170,9 +429,6 @@ public class AiService {
             if (afterWait != null) return afterWait;
 
             if (!locked) {
-                // 没抢到锁说明同一视频的上下文仍在被另一个消费者构建。此处绝不能自己再跑一遍——
-                // 那正是要消除的重复 ASR/OCR。本地等待只负责消化短时争用，超出等待窗口就交给
-                // RocketMQ 做跨时间重投：等对方落盘后，重投的这条消息会在上面两次复用检查中直接命中。
                 telemetry.increment(traceId, "contextLockContentions", 1);
                 log.warn("context_build_in_progress mediaId={} contentHash={} waitedSeconds={}",
                         mediaFile.getId(), contentHash, CONTEXT_LOCK_WAIT_SECONDS);
@@ -187,7 +443,6 @@ public class AiService {
         }
     }
 
-    /** 命中内容级上下文时，把它挂到当前 mediaId 上并改写素材地址，跳过整段 ASR/OCR。 */
     private VideoContext reuseContentContext(MediaFile mediaFile,
                                              String userGoal,
                                              String traceId,
@@ -195,10 +450,11 @@ public class AiService {
         Long ownerMediaId = contextOwner(contentHash);
         if (ownerMediaId == null || ownerMediaId.equals(mediaFile.getId())) return null;
 
-        VideoContext ownerContext = checkpointService.loadContext(ownerMediaId);
+        VideoContext ownerContext = checkpointService.loadContextDb(ownerMediaId);
         if (ownerContext == null) {
-            // 归属记录过期或对应检查点已被清理，丢弃这条索引，走正常构建。
-            redisTemplate.delete(AnalysisTaskKeys.contextOwner(contentHash));
+            if (redisTemplate != null) {
+                redisTemplate.delete(AnalysisTaskKeys.contextOwner(contentHash));
+            }
             return null;
         }
 
@@ -227,7 +483,6 @@ public class AiService {
                 videoContextService.deleteEvidenceFrames(context);
                 throw e;
             }
-            // 先落盘再登记归属：登记成功即意味着该上下文确实可被读取，避免别人拿到空索引。
             rememberContextOwner(contentHash, mediaFile.getId());
             telemetry.stage(traceId, TaskStage.VIDEO_CONTEXT.name(), started, true);
             return context;
@@ -238,6 +493,7 @@ public class AiService {
     }
 
     private Long contextOwner(String contentHash) {
+        if (redisTemplate == null) return null;
         try {
             String value = redisTemplate.opsForValue().get(AnalysisTaskKeys.contextOwner(contentHash));
             return value == null ? null : Long.valueOf(value);
@@ -245,13 +501,13 @@ public class AiService {
             redisTemplate.delete(AnalysisTaskKeys.contextOwner(contentHash));
             return null;
         } catch (RuntimeException e) {
-            // 复用只是省钱优化，Redis 故障时退回正常构建，不能因此让分析失败。
             log.warn("context_owner_read_failed contentHash={} errorType={}", contentHash, e.getClass().getSimpleName());
             return null;
         }
     }
 
     private void rememberContextOwner(String contentHash, Long mediaId) {
+        if (redisTemplate == null) return;
         try {
             redisTemplate.opsForValue().set(
                     AnalysisTaskKeys.contextOwner(contentHash),
@@ -283,7 +539,8 @@ public class AiService {
             String followUpGoal = contextualQuestion(originalGoal, previous, question);
             VideoContext followUpContext = new VideoContext(
                     context.source(), followUpGoal, context.segments());
-            return TaskStatus.completed(agentLoopService.run(
+            // 追问走无状态执行路径：只读利用 mediaId 检索长视频证据，绝不读写活跃分析任务的持久化 Checkpoint。
+            return TaskStatus.completed(agentLoopService.runStateless(
                     mediaId, followUpContext, modeRegistry.of(resolvedMode))).result();
         } finally {
             telemetry.flush(traceId);
@@ -312,6 +569,19 @@ public class AiService {
             telemetry.flush(traceId);
             telemetry.clear();
         }
+    }
+
+    /** 保存用户反馈并返回修订后的计划，交由 Dispatch 在同一事务内预留运行头与修订记录。 */
+    public AgentState.AgentPlan prepareRevisionPlan(AgentFeedback feedback, AnalysisMode mode) {
+        AnalysisMode resolvedMode = mode == null ? AnalysisMode.GENERAL : mode;
+        AgentFeedback normalized = feedback.normalized(resolvedMode);
+        checkpointService.saveFeedback(normalized);
+        String goal = normalized.correctedGoal() == null || normalized.correctedGoal().isBlank()
+                ? normalized.goal()
+                : normalized.correctedGoal().trim();
+        return normalized.correctedTasks().isEmpty()
+                ? null
+                : new AgentState.AgentPlan(goal, normalized.correctedTasks());
     }
 
     /** 兼容旧调用方:未指定模式时按 GENERAL 暂存修正。 */
@@ -373,8 +643,8 @@ public class AiService {
                         segment.transcript(),
                         segment.ocrTexts(),
                         segment.evidenceFrames().isEmpty()
-                                ? java.util.List.of()
-                                : java.util.List.of(targetSource + "#timestampMs=" + segment.startMs())))
+                                ? List.of()
+                                : List.of(targetSource + "#timestampMs=" + segment.startMs())))
                 .toList());
     }
 
@@ -391,10 +661,14 @@ public class AiService {
                 """.formatted(originalGoal, previousResult, question);
     }
 
-    private void persistResult(MediaFile mediaFile, AgentState agentState) {
+    private void persistResultInTx(MediaFile mediaFile, AgentState agentState) {
         if (agentState.result() == null) throw new IllegalStateException("Agent 未生成分析结果");
         mediaFile.setAiSummary(TaskStatus.completed(agentState).result());
         mediaFileMapper.updateById(mediaFile);
+    }
+
+    private void persistResult(MediaFile mediaFile, AgentState agentState) {
+        persistResultInTx(mediaFile, agentState);
         mediaService.invalidateUserList(mediaFile.getUserId());
     }
 }

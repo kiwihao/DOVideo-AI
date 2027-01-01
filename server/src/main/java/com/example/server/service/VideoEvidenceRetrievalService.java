@@ -84,6 +84,7 @@ public class VideoEvidenceRetrievalService {
             vectorStore.upsert(mediaId, chunks);
             telemetry.incrementCurrent("vectorStoreWrites", chunks.size());
         } catch (RuntimeException e) {
+            AgentExecutionBudget.rethrowIfExhausted(e);
             // 向量库挂了仍可走内存向量和关键词，别让检索基础设施拖垮分析主链路。
             telemetry.incrementCurrent("vectorStoreFallbacks", 1);
         }
@@ -109,6 +110,7 @@ public class VideoEvidenceRetrievalService {
             vectorStore.search(mediaId, queryEmbedding, TOP_K * 2).forEach(hit ->
                     scores.put(hit.startMs() + ":" + hit.endMs(), hit.score()));
         } catch (RuntimeException e) {
+            AgentExecutionBudget.rethrowIfExhausted(e);
             telemetry.incrementCurrent("vectorStoreFallbacks", 1);
         }
         return scores;
@@ -202,15 +204,18 @@ public class VideoEvidenceRetrievalService {
             VideoRetrievalIntent intent = deepSeekUtils.planRetrieval(goal);
             if (!intent.semanticQuery().isBlank()) return intent;
         } catch (RuntimeException e) {
+            AgentExecutionBudget.rethrowIfExhausted(e);
             telemetry.incrementCurrent("retrievalIntentFallbacks", 1);
         }
         return new VideoRetrievalIntent(goal, fallbackTerms(goal), fallbackTerms(goal));
     }
 
     private List<Double> embed(String text) {
+        AgentExecutionBudget.check("RETRIEVAL_EMBEDDING");
         try {
             return embeddingUtils.embed(text);
         } catch (RuntimeException e) {
+            AgentExecutionBudget.rethrowIfExhausted(e);
             telemetry.incrementCurrent("embeddingFallbacks", 1);
             return List.of();
         }

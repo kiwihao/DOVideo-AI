@@ -87,14 +87,14 @@ public class LongVideoContextService {
         return segment.startMs() + ":" + segment.endMs();
     }
 
-    private VideoContext withinBudget(VideoContext context,
-                                      List<VideoContext.VideoSegment> candidates) {
+    VideoContext withinBudget(VideoContext context,
+                              List<VideoContext.VideoSegment> candidates) {
         List<VideoContext.VideoSegment> selected = new ArrayList<>();
         int usedChars = 0;
         for (VideoContext.VideoSegment segment : candidates) {
             int segmentChars = segment.transcript().length()
                     + segment.ocrTexts().stream().mapToInt(String::length).sum();
-            if (!selected.isEmpty() && usedChars + segmentChars > MAX_CONTEXT_CHARS) continue;
+            if (segmentChars > MAX_CONTEXT_CHARS - usedChars) continue;
             selected.add(segment);
             usedChars += segmentChars;
         }

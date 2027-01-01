@@ -1,7 +1,7 @@
 import { computed, ref } from 'vue'
-import { apiRequest } from './api'
-import { DEMO_EVALUATION, DEMO_ITEM, DEMO_PLAN, DEMO_RESULT, DEMO_TRACE } from './demoData'
-import { renderMarkdown } from './markdown'
+import { apiRequest } from './api.js'
+import { DEMO_EVALUATION, DEMO_ITEM, DEMO_PLAN, DEMO_RESULT, DEMO_TRACE } from './demoData.js'
+import { renderMarkdown } from './markdown.js'
 
 const DEFAULT_GOAL = '理解视频核心内容，提炼关键结论，并给出带时间戳的证据和可执行建议'
 
@@ -144,6 +144,8 @@ export function useAnalysisWorkspace({
     includeEvaluation,
     analysisMode = sidebar.value.analysisMode || 'GENERAL'
   ) => {
+    const workspace = sidebar.value
+    const isCurrent = () => sidebar.value === workspace && isCurrentWorkspace(id, 'ai', goal, analysisMode)
     const params = new URLSearchParams({ id: String(id), goal, mode: analysisMode })
     const requests = [
       apiRequest(`/analysis/agent-plan?${params}`),
@@ -152,11 +154,12 @@ export function useAnalysisWorkspace({
     if (includeEvaluation) requests.push(apiRequest(`/analysis/agent-evaluation?${params}`))
 
     const settled = await Promise.allSettled(requests)
-    if (!isCurrentWorkspace(id, 'ai', goal, analysisMode)) return
+    if (!isCurrent()) return
     const [plan, trace, evaluation] = await Promise.all(settled.map(readSettledJson))
-    if (plan && !sidebar.value.editingPlan) sidebar.value.plan = plan
-    if (trace) sidebar.value.trace = trace
-    if (includeEvaluation && evaluation) sidebar.value.evaluation = evaluation
+    if (!isCurrent()) return
+    if (plan && !workspace.editingPlan) workspace.plan = plan
+    if (trace) workspace.trace = trace
+    if (includeEvaluation && evaluation) workspace.evaluation = evaluation
   }
 
   const startTaskStream = (id, type, goal = '', analysisMode = 'GENERAL') => {
@@ -347,18 +350,18 @@ export function useAnalysisWorkspace({
     }
     if (demoMode) return
 
+    const workspace = sidebar.value
+    const isCurrent = () => sidebar.value === workspace && isCurrentWorkspace(item.id, 'ai', goal, analysisMode)
     loadPlayback(item.id)
     try {
-      const params = new URLSearchParams({ id: String(item.id), goal, mode: sidebar.value.analysisMode || 'GENERAL' })
+      const params = new URLSearchParams({ id: String(item.id), goal, mode: analysisMode })
       const response = await apiRequest(`/analysis/analysis-status?${params}`)
       if (!response.ok) {
         const detail = await response.text()
         throw new Error(detail || '历史分析状态加载失败')
       }
       const status = await response.json()
-      if (sidebar.value.mediaId !== item.id
-        || sidebar.value.goal !== goal
-        || sidebar.value.analysisMode !== analysisMode) return
+      if (!isCurrent()) return
 
       if (status.state === 'COMPLETED') {
         sidebar.value.mode = 'result'
@@ -376,9 +379,7 @@ export function useAnalysisWorkspace({
       }
     } catch (error) {
       console.warn('Previous analysis unavailable', error)
-      if (sidebar.value.mediaId === item.id
-        && sidebar.value.goal === goal
-        && sidebar.value.analysisMode === analysisMode) {
+      if (isCurrent()) {
         sidebar.value.error = error.message || '历史分析状态加载失败，可以重新提交'
       }
     }

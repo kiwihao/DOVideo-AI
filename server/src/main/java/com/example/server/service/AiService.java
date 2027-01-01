@@ -78,15 +78,11 @@ public class AiService {
 
     public void asyncAnalyze(Long mediaId, String userGoal, AnalysisMode mode) {
         AnalysisMode resolvedMode = mode == null ? AnalysisMode.GENERAL : mode;
+        MediaFile mediaFile = mediaFileMapper.selectById(mediaId);
+        if (mediaFile == null) throw new IllegalArgumentException("media does not exist: " + mediaId);
         String traceId = telemetry.start(mediaId, userGoal, resolvedMode);
         telemetry.bind(traceId);
         TaskStage currentStage = TaskStage.VIDEO_CONTEXT;
-        MediaFile mediaFile = mediaFileMapper.selectById(mediaId);
-        if (mediaFile == null) {
-            telemetry.flush(traceId);
-            telemetry.clear();
-            throw new IllegalArgumentException("media does not exist: " + mediaId);
-        }
 
         try {
             // Checkpoint 键 = (mediaId, goalDigest(goal, mode)):不同模式的同一目标互不串键,
@@ -120,10 +116,11 @@ public class AiService {
                 checkpointService.saveFailure(mediaId, userGoal, resolvedMode, currentStage, e);
             } catch (RuntimeException checkpointError) {
                 e.addSuppressed(checkpointError);
-                log.error("agent_failure_checkpoint_write_failed traceId={} mediaId={}",
-                        traceId, mediaId, checkpointError);
+                log.error("agent_failure_checkpoint_write_failed traceId={} mediaId={} errorType={}",
+                        traceId, mediaId, checkpointError.getClass().getSimpleName());
             }
-            log.error("agent_analysis_failed traceId={} mediaId={}", traceId, mediaId, e);
+            log.error("agent_analysis_failed traceId={} mediaId={} stage={} errorType={}",
+                    traceId, mediaId, currentStage, e.getClass().getSimpleName());
             if (e instanceof AgentLoopService.BudgetExceededException budgetExceeded) {
                 throw budgetExceeded;
             }
@@ -249,7 +246,7 @@ public class AiService {
             return null;
         } catch (RuntimeException e) {
             // 复用只是省钱优化，Redis 故障时退回正常构建，不能因此让分析失败。
-            log.warn("context_owner_read_failed contentHash={}", contentHash, e);
+            log.warn("context_owner_read_failed contentHash={} errorType={}", contentHash, e.getClass().getSimpleName());
             return null;
         }
     }
@@ -261,7 +258,8 @@ public class AiService {
                     String.valueOf(mediaId),
                     CONTEXT_OWNER_TTL);
         } catch (RuntimeException e) {
-            log.warn("context_owner_write_failed contentHash={} mediaId={}", contentHash, mediaId, e);
+            log.warn("context_owner_write_failed contentHash={} mediaId={} errorType={}",
+                    contentHash, mediaId, e.getClass().getSimpleName());
         }
     }
 
@@ -285,8 +283,8 @@ public class AiService {
             String followUpGoal = contextualQuestion(originalGoal, previous, question);
             VideoContext followUpContext = new VideoContext(
                     context.source(), followUpGoal, context.segments());
-            return agentLoopService.run(
-                    mediaId, followUpContext, modeRegistry.of(resolvedMode)).result().toMarkdown();
+            return TaskStatus.completed(agentLoopService.run(
+                    mediaId, followUpContext, modeRegistry.of(resolvedMode))).result();
         } finally {
             telemetry.flush(traceId);
             telemetry.clear();
@@ -362,8 +360,7 @@ public class AiService {
         VideoContext sourceContext = checkpointService.loadContext(sourceMediaId);
         if (sourceContext == null) return false;
         checkpointService.saveContext(mediaId, reusableContext(mediaFile.getFilePath(), sourceContext));
-        checkpointService.saveResult(mediaId, new AgentState(
-                state.goal(), state.plan(), state.result(), state.critique(), state.round()), mode);
+        checkpointService.saveResult(mediaId, state, mode);
         persistResult(mediaFile, state);
         return true;
     }
@@ -382,7 +379,8 @@ public class AiService {
     }
 
     private String contextualQuestion(String originalGoal, AgentState previous, String question) {
-        if (originalGoal == null || previous == null || previous.result() == null) return question;
+        if (originalGoal == null || previous == null || previous.result() == null
+                || previous.critique() == null || !previous.critique().passed()) return question;
         String previousResult = previous.result().toMarkdown();
         if (previousResult.length() > 4_000) previousResult = previousResult.substring(0, 4_000);
         return """
@@ -395,7 +393,7 @@ public class AiService {
 
     private void persistResult(MediaFile mediaFile, AgentState agentState) {
         if (agentState.result() == null) throw new IllegalStateException("Agent 未生成分析结果");
-        mediaFile.setAiSummary(agentState.result().toMarkdown());
+        mediaFile.setAiSummary(TaskStatus.completed(agentState).result());
         mediaFileMapper.updateById(mediaFile);
         mediaService.invalidateUserList(mediaFile.getUserId());
     }

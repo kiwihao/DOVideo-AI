@@ -372,7 +372,7 @@
                 </div>
               </div>
               <div class="markdown-content" v-html="renderedMarkdown" @click="seekEvidence"></div>
-              <details v-if="sidebar.plan?.tasks?.length || traceStages.length" class="agent-inspector">
+              <details v-if="sidebar.plan?.tasks?.length || traceStages.length || hasEvaluation" class="agent-inspector">
                 <summary>分析详情</summary>
                 <div class="agent-inspector-content">
                 <div v-if="sidebar.plan?.tasks?.length" class="agent-meta-block">
@@ -399,10 +399,12 @@
                   <span class="meta-label">执行轨迹</span>
                   <div class="stage-list"><span v-for="stage in traceStages" :key="stage[0]">{{ stage[0] }} · {{ stage[1] }}</span></div>
                 </div>
-                <div v-if="sidebar.evaluation && Object.keys(sidebar.evaluation).length" class="quality-row">
+                <div v-if="hasEvaluation" class="quality-row">
+                  <span v-if="sidebar.evaluation.taskCompleted != null">任务{{ sidebar.evaluation.taskCompleted ? '已完成' : '未完成' }}</span>
                   <span>结构完整 {{ sidebar.evaluation.structuredValid ? '通过' : '待完善' }}</span>
-                  <span>证据支持 {{ formatPercent(sidebar.evaluation.evidenceSupportRate) }}</span>
-                  <span>Critic {{ sidebar.evaluation.criticPassed ? '通过' : '达到轮次上限' }}</span>
+                  <span title="引文在声明的时间和来源中匹配的比例">引文匹配率 {{ formatPercent(sidebar.evaluation.evidenceSupportRate) }}</span>
+                  <span title="有匹配引文且 claim 与结论一致的比例，不能保证语义正确">结论绑定率 {{ sidebar.evaluation.claimEvidenceSupportRate == null ? '未知' : formatPercent(sidebar.evaluation.claimEvidenceSupportRate) }}</span>
+                  <span>质量校验 {{ sidebar.evaluation.qualityChecked === false ? '未执行' : sidebar.evaluation.criticPassed ? '通过' : '未通过，请人工核验' }}</span>
                 </div>
                 </div>
               </details>
@@ -945,6 +947,7 @@ const {
   findMediaItem: id => list.value.find(item => item.id === id),
   onAnswerAppended: () => scrollToLatestAnswer()
 })
+const hasEvaluation = computed(() => Object.keys(sidebar.value.evaluation ?? {}).length > 0)
 
 /** 追问的答案追加在长文末尾，主动滚过去，否则用户会以为“点了没反应”。 */
 const scrollToLatestAnswer = async () => {

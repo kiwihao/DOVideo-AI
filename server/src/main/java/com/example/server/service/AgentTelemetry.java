@@ -1,6 +1,7 @@
 package com.example.server.service;
 
 import com.example.server.dto.AnalysisMode;
+import com.example.server.dto.AgentState;
 import com.example.server.utils.AnalysisTaskKeys;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -15,6 +16,8 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -30,7 +33,8 @@ public class AgentTelemetry {
 
     private final Map<String, TraceData> traces = new ConcurrentHashMap<>();
     private final Map<String, String> latestTraceByTask = new ConcurrentHashMap<>();
-    private final ThreadLocal<String> currentTrace = new ThreadLocal<>();
+    private final Object traceLifecycle = new Object();
+    private final ThreadLocal<TraceData> currentTrace = new ThreadLocal<>();
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
 
@@ -46,29 +50,52 @@ public class AgentTelemetry {
     public String start(Long taskId, String goal, AnalysisMode mode) {
         String goalDigest = AnalysisTaskKeys.goalDigest(goal, mode);
         String taskKey = taskKey(taskId, goalDigest);
-        if (traces.size() >= MAX_TRACES) {
-            traces.values().stream()
-                    .min(Comparator.comparing(trace -> trace.startedAt))
-                    .ifPresent(trace -> {
-                        traces.remove(trace.traceId);
-                        latestTraceByTask.remove(trace.taskKey, trace.traceId);
-                    });
-        }
         String traceId = UUID.randomUUID().toString();
-        traces.put(traceId, new TraceData(traceId, taskId, goalDigest, taskKey));
-        latestTraceByTask.put(taskKey, traceId);
-        currentTrace.set(traceId);
-        persist(traces.get(traceId));
+        TraceData trace = new TraceData(traceId, taskId, goalDigest, taskKey);
+        synchronized (traceLifecycle) {
+            traces.put(traceId, trace);
+            latestTraceByTask.put(taskKey, traceId);
+            switchBinding(trace);
+            evictCompletedTraces();
+        }
+        persist(trace);
         log.info("agent_trace traceId={} taskId={} stage=START status=SUCCESS", traceId, taskId);
         return traceId;
     }
 
     public void bind(String traceId) {
-        currentTrace.set(traceId);
+        synchronized (traceLifecycle) {
+            switchBinding(traceId == null ? null : traces.get(traceId));
+            evictCompletedTraces();
+        }
     }
 
     public void clear() {
-        currentTrace.remove();
+        bind(null);
+    }
+
+    private void switchBinding(TraceData next) {
+        TraceData previous = currentTrace.get();
+        if (previous == next) return;
+        if (previous != null) previous.bindings--;
+        if (next == null) {
+            currentTrace.remove();
+        } else {
+            next.bindings++;
+            currentTrace.set(next);
+        }
+    }
+
+    /** Keep all live attempts even if they temporarily exceed the in-memory history limit. */
+    private void evictCompletedTraces() {
+        while (traces.size() > MAX_TRACES) {
+            TraceData oldest = traces.values().stream()
+                    .filter(trace -> trace.bindings == 0)
+                    .min(Comparator.comparing(trace -> trace.startedAt)).orElse(null);
+            if (oldest == null) return;
+            traces.remove(oldest.traceId, oldest);
+            latestTraceByTask.remove(oldest.taskKey, oldest.traceId);
+        }
     }
 
     public void flush(String traceId) {
@@ -95,19 +122,18 @@ public class AgentTelemetry {
     }
 
     public void incrementCurrent(String metric, long amount) {
-        String traceId = currentTrace.get();
-        if (traceId != null) increment(traceId, metric, amount);
+        TraceData trace = currentTrace.get();
+        if (trace != null) trace.increment(metric, amount);
     }
 
     public void valueCurrent(String metric, double value) {
-        String traceId = currentTrace.get();
-        TraceData trace = traceId == null ? null : traces.get(traceId);
+        TraceData trace = currentTrace.get();
         if (trace != null) trace.values.put(metric, value);
     }
 
     public void failCurrentStage(String stage, long startedNanos) {
-        String traceId = currentTrace.get();
-        if (traceId != null) stage(traceId, stage, startedNanos, false);
+        TraceData trace = currentTrace.get();
+        if (trace != null) stage(trace.traceId, stage, startedNanos, false);
     }
 
     public void modelCall(String stage,
@@ -116,8 +142,7 @@ public class AgentTelemetry {
                           double inputPricePerMillion,
                           double outputPricePerMillion,
                           long startedNanos) {
-        String traceId = currentTrace.get();
-        TraceData trace = traceId == null ? null : traces.get(traceId);
+        TraceData trace = currentTrace.get();
         if (trace == null) return;
 
         long inputTokens = estimateTokens(prompt);
@@ -128,12 +153,29 @@ public class AgentTelemetry {
         trace.estimatedCost.add(
                 inputTokens * inputPricePerMillion / 1_000_000D
                         + outputTokens * outputPricePerMillion / 1_000_000D);
-        stage(traceId, stage, startedNanos, true);
+        stage(trace.traceId, stage, startedNanos, true);
+    }
+
+    /** A dispatched request that failed may still have consumed input tokens at the provider. */
+    public void modelAttemptFailed(String prompt, double inputPricePerMillion) {
+        TraceData trace = currentTrace.get();
+        if (trace == null) return;
+        long inputTokens = estimateTokens(prompt);
+        trace.increment("modelCallFailures", 1);
+        trace.increment("inputTokensEstimated", inputTokens);
+        trace.estimatedCost.add(inputTokens * inputPricePerMillion / 1_000_000D);
+    }
+
+    public void decision(AgentState.Decision decision) {
+        TraceData trace = currentTrace.get();
+        if (trace != null && traces.get(trace.traceId) == trace) {
+            trace.decisions.add(decision);
+            persist(trace);
+        }
     }
 
     public BudgetUsage currentUsage() {
-        String traceId = currentTrace.get();
-        TraceData trace = traceId == null ? null : traces.get(traceId);
+        TraceData trace = currentTrace.get();
         return trace == null
                 ? new BudgetUsage(0, 0)
                 : new BudgetUsage(
@@ -145,8 +187,7 @@ public class AgentTelemetry {
     public record BudgetUsage(long estimatedTokens, double estimatedCost) { }
 
     ModelUsage currentModelUsage() {
-        String traceId = currentTrace.get();
-        TraceData trace = traceId == null ? null : traces.get(traceId);
+        TraceData trace = currentTrace.get();
         if (trace == null) return new ModelUsage(0, 0, 0, 0, 0);
         return new ModelUsage(trace.counterValue("modelCalls") + trace.counterValue("modelCallFailures"),
                 trace.counterValue("modelCallFailures"), trace.counterValue("inputTokensEstimated"),
@@ -172,6 +213,7 @@ public class AgentTelemetry {
         String traceId = latestTraceByTask.get(taskKey);
         TraceData trace = traceId == null ? null : traces.get(traceId);
         if (trace != null) return trace.snapshot();
+        if (redisTemplate == null) return Map.of();
         try {
             if (traceId == null) {
                 traceId = redisTemplate.opsForValue().get(
@@ -182,7 +224,7 @@ public class AgentTelemetry {
                     ? Map.of()
                     : objectMapper.readValue(snapshot, new TypeReference<Map<String, Object>>() { });
         } catch (Exception e) {
-            log.warn("agent_trace_read_failed taskId={}", taskId, e);
+            log.warn("agent_trace_read_failed taskId={} errorType={}", taskId, e.getClass().getSimpleName());
             return Map.of();
         }
     }
@@ -195,6 +237,10 @@ public class AgentTelemetry {
             traceIds.add(entry.getValue());
             return true;
         });
+        if (redisTemplate == null) {
+            traceIds.forEach(traces::remove);
+            return;
+        }
         try {
             Set<String> latestKeys = redisTemplate.opsForSet().members(traceIndexKey(taskId));
             if (latestKeys != null) {
@@ -207,12 +253,13 @@ public class AgentTelemetry {
             traceIds.forEach(traceId -> redisTemplate.delete(traceKey(traceId)));
             redisTemplate.delete(traceIndexKey(taskId));
         } catch (RuntimeException e) {
-            log.warn("agent_trace_cleanup_failed taskId={}", taskId, e);
+            log.warn("agent_trace_cleanup_failed taskId={} errorType={}", taskId, e.getClass().getSimpleName());
         }
         traceIds.forEach(traces::remove);
     }
 
     private void persist(TraceData trace) {
+        if (redisTemplate == null) return; // Standalone experiment, in-memory trace only.
         try {
             redisTemplate.opsForValue().set(
                     traceKey(trace.traceId), objectMapper.writeValueAsString(trace.snapshot()), TRACE_TTL);
@@ -222,7 +269,8 @@ public class AgentTelemetry {
             redisTemplate.opsForSet().add(traceIndexKey(trace.taskId), latestKey);
             redisTemplate.expire(traceIndexKey(trace.taskId), TRACE_TTL);
         } catch (Exception e) {
-            log.warn("agent_trace_persist_failed traceId={} taskId={}", trace.traceId, trace.taskId, e);
+            log.warn("agent_trace_persist_failed traceId={} taskId={} errorType={}",
+                    trace.traceId, trace.taskId, e.getClass().getSimpleName());
         }
     }
 
@@ -258,7 +306,9 @@ public class AgentTelemetry {
         private final Map<String, Long> stageDurations = new ConcurrentHashMap<>();
         private final Map<String, LongAdder> counters = new ConcurrentHashMap<>();
         private final Map<String, Double> values = new ConcurrentHashMap<>();
+        private final List<AgentState.Decision> decisions = new CopyOnWriteArrayList<>();
         private final DoubleAdder estimatedCost = new DoubleAdder();
+        private int bindings; // Guarded by traceLifecycle.
 
         private TraceData(String traceId, Long taskId, String goalDigest, String taskKey) {
             this.traceId = traceId;
@@ -286,6 +336,7 @@ public class AgentTelemetry {
             result.put("startedAt", startedAt);
             result.put("stageDurationMs", new LinkedHashMap<>(stageDurations));
             result.put("counters", counterSnapshot);
+            result.put("decisions", List.copyOf(decisions));
             result.put("values", new LinkedHashMap<>(values));
             result.put("estimatedCost", estimatedCost.sum());
             return result;

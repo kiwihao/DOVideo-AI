@@ -159,7 +159,8 @@ public class VideoAnalysisConsumer implements RocketMQListener<AnalysisTaskMsg> 
             taskEventService.publishAnalysis(mediaId, msg.getUserGoal(), mode,
                     TaskStatus.of(TaskStatus.State.FAILED, e.getMessage()),
                     TaskStage.BUDGET_EXHAUSTED);
-            log.warn("video_analysis_budget_exhausted mediaId={} reason={}", mediaId, e.getMessage());
+            log.warn("video_analysis_budget_exhausted mediaId={} attempt={} errorType={}",
+                    mediaId, attempt, e.getClass().getSimpleName());
             return;
         } catch (Exception e) {
             // 参数非法、资源不存在、越权这类失败重投多少次都一样，直接收敛到失败台账，
@@ -173,8 +174,9 @@ public class VideoAnalysisConsumer implements RocketMQListener<AnalysisTaskMsg> 
                 taskEventService.publishAnalysis(mediaId, msg.getUserGoal(), mode,
                         TaskStatus.of(TaskStatus.State.PROCESSING, "本次执行失败，等待消息队列重试"),
                         TaskStage.RETRYING);
-                log.warn("video_analysis_retry_scheduled mediaId={} attempt={}", mediaId, attempt, e);
-                throw new IllegalStateException("视频分析消费失败，交由 RocketMQ 重试", e);
+                log.warn("video_analysis_retry_scheduled mediaId={} attempt={} errorType={}",
+                        mediaId, attempt, e.getClass().getSimpleName());
+                throw new IllegalStateException("视频分析消费失败，交由 RocketMQ 重试");
             }
             if (acquired && (permanent || attempt >= MAX_DELIVERY_ATTEMPTS)) {
                 try {
@@ -183,25 +185,27 @@ public class VideoAnalysisConsumer implements RocketMQListener<AnalysisTaskMsg> 
                         failedTaskService.record(msg, attempt, e);
                     } catch (RuntimeException recordError) {
                         e.addSuppressed(recordError);
-                        log.error("failed_analysis_record_write_failed mediaId={}", mediaId, recordError);
+                        log.error("failed_analysis_record_write_failed mediaId={} errorType={}",
+                                mediaId, recordError.getClass().getSimpleName());
                     }
                     rocketMQTemplate.convertAndSend(deadLetterTopic, msg);
                     saveStage(mediaId, msg.getUserGoal(), mode, TaskStage.DEAD_LETTERED);
                     taskEventService.publishAnalysis(mediaId, msg.getUserGoal(), mode,
                             TaskStatus.of(TaskStatus.State.FAILED, "分析失败，已进入人工处理队列"),
                             TaskStage.DEAD_LETTERED);
-                    log.error("video_analysis_dead_lettered mediaId={} attempts={} permanent={}",
-                            mediaId, attempt, permanent, e);
+                    log.error("video_analysis_dead_lettered mediaId={} attempts={} permanent={} errorType={}",
+                            mediaId, attempt, permanent, e.getClass().getSimpleName());
                     return;
                 } catch (RuntimeException deadLetterError) {
                     retrying = true;
-                    deadLetterError.addSuppressed(e);
-                    log.error("video_analysis_dead_letter_dispatch_failed mediaId={}", mediaId, deadLetterError);
-                    throw deadLetterError;
+                    log.error("video_analysis_dead_letter_dispatch_failed mediaId={} errorType={}",
+                            mediaId, deadLetterError.getClass().getSimpleName());
+                    throw new IllegalStateException("视频分析失败消息投递失败，交由 RocketMQ 重试");
                 }
             }
-            log.error("video_analysis_consume_failed mediaId={}", mediaId, e);
-            throw new IllegalStateException("视频分析消费失败", e);
+            log.error("video_analysis_consume_failed mediaId={} attempt={} errorType={}",
+                    mediaId, attempt, e.getClass().getSimpleName());
+            throw new IllegalStateException("视频分析消费失败");
         } finally {
             if (acquired) {
                 if (!retrying) redisTemplate.delete(java.util.List.of(activeKey, attemptsKey));

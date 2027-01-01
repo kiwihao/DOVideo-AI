@@ -53,7 +53,7 @@ public class SegmentedTranscriptionService {
                 failedSegments++;
                 lastSegmentError = e;
                 telemetry.increment(traceId, "asrSegmentFailures", 1);
-                log.warn("asr_segment_failed segment={} file={}", i, audioFile.getFileName(), e);
+                log.warn("asr_segment_failed segment={} errorType={}", i, e.getClass().getSimpleName());
             }
         }
         if (result.isEmpty() && failedSegments > 0) {

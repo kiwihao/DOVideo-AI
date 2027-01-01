@@ -45,6 +45,11 @@ class ExperimentTest(unittest.TestCase):
         self.assertEqual(4, len({r["video"] for r in self.labels}))
         for case in self.cases:
             self.assertEqual({"id", "context", "report", "claimIndex", "failed", "manualIds"}, set(case))
+        for label in self.labels:
+            for field in ("required", "forbidden"):
+                self.assertIsInstance(label[field], list)
+                self.assertTrue(label[field])
+                self.assertTrue(all(isinstance(item, str) and item.strip() for item in label[field]))
         runs = [output(case, group, "", status="DRY_RUN")
                 for i, case in enumerate(self.cases)
                 for group in (("E0", "FULL") if i < 6 else ("E0", "E1", "E2"))]

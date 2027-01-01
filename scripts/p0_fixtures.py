@@ -30,9 +30,11 @@ def fixtures():
                            report=dict(title="通知", conclusions=[claim], evidence=[citation],
                                        suggestions=[], sections=[]),
                            claimIndex=0, failed=False, manualIds=[]))
+        req = [required] if isinstance(required, str) else list(required)
+        forb = [forbidden] if isinstance(forbidden, str) else list(forbidden)
         labels.append(dict(id=case_id, video=video, origin="INJECTED", split=split,
                            originalCorrect=expected == "SUPPORTED", originalCritic=None,
-                           expected=expected, keyIds=keys.split(), required=required, forbidden=forbidden))
+                           expected=expected, keyIds=keys.split(), required=req, forbidden=forb))
 
     video, split = "v1", "DEV"
     segments = golden["活动通知-场地变更"]

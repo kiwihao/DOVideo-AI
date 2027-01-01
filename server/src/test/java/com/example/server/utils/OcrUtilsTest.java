@@ -44,7 +44,7 @@ class OcrUtilsTest {
             assertFalse(text.isBlank(), "OCR 结果不应为空");
             assertTrue(text.contains("12345"), "应识别出 12345，实际: " + text);
             assertTrue(text.contains("OCR"), "应识别出 OCR，实际: " + text);
-            System.out.println("OCR result: " + text);
+            assertFalse(text.contains("Estimating resolution"), "Tesseract 诊断不能混入 OCR 正文");
         } finally {
             //noinspection ResultOfMethodCallIgnored
             image.delete();

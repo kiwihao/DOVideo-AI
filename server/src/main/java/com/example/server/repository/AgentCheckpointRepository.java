@@ -139,7 +139,8 @@ public class AgentCheckpointRepository {
             Object cached = redisTemplate.opsForHash().get(redisKey, field);
             if (cached != null) return reader.read(cached.toString());
         } catch (Exception e) {
-            log.warn("agent_checkpoint_cache_read_failed key={} field={}", redisKey, field, e);
+            log.warn("agent_checkpoint_cache_read_failed key={} field={} errorType={}",
+                    redisKey, field, e.getClass().getSimpleName());
             evictField(redisKey, field, e);
         }
         try {
@@ -159,7 +160,8 @@ public class AgentCheckpointRepository {
             if (stage != null) redisTemplate.opsForHash().put(key, "stage", stage);
             redisTemplate.expire(key, CACHE_TTL);
         } catch (RuntimeException e) {
-            log.warn("agent_checkpoint_cache_write_failed key={} field={}", key, field, e);
+            log.warn("agent_checkpoint_cache_write_failed key={} field={} errorType={}",
+                    key, field, e.getClass().getSimpleName());
             evictFields(key, e, field, "stage");
         }
     }

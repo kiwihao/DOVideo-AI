@@ -58,7 +58,8 @@ public class ModeRouter {
             return new RouteDecision(mode, reason);
         } catch (Exception e) {
             // 路由失败绝不能拖垮分析:记录后回退通用模式,让任务照常进行。
-            log.warn("自动意图路由失败,回退 GENERAL。goalLength={}", goal.length(), e);
+            log.warn("自动意图路由失败,回退 GENERAL。goalLength={} errorType={}",
+                    goal.length(), e.getClass().getSimpleName());
             return new RouteDecision(AnalysisMode.GENERAL, "意图识别暂不可用,已按通用模式分析");
         }
     }

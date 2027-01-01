@@ -243,6 +243,26 @@ npm run dev
 
 只查看前端 Agent 工作台时，可以打开 `http://localhost:5173/?demo`。Demo 模式使用内置示例数据，不依赖后端服务。
 
+### 单句复核实验
+
+从仓库根目录运行 `python -B scripts/p0_experiment.py smoke`，用 Python 3 和 JDK 21 复跑夹具生成、Java 离线选段、盲评表生成与汇总。Linux 上可使用 `python3`。实验目录、分组和人工评分字段见[单句复核的配对实验](docs/p0-experiment.md)。
+
+采集有权使用的本地视频时，把原片、转写、模型输入和结果保存在仓库外的受控目录，或仓库根目录的 `.p0-lab/`。下面的 `media.json` 使用 `{ "video": "video-01", "file": ".p0-lab/session/video.mp4", "question": "视频里的活动最终在哪里举行？" }` 结构，`video` 是匿名 ID，`file` 是原片的绝对路径或相对仓库根目录的路径。
+
+在 PowerShell 中运行以下采集和报告命令。采集依赖 FFmpeg、Tesseract、本机 MinIO 与 ASR。MinIO 使用 `P0_MINIO_ENDPOINT`、`P0_MINIO_BUCKET`、`P0_MINIO_ACCESS_KEY`、`P0_MINIO_SECRET_KEY`，ASR 使用 `P0_ASR_URL`、`P0_ASR_MODEL` 和可选的 `P0_ASR_KEY`。报告使用 `P0_BASE_URL`、`P0_MODEL` 和可选的 `P0_API_KEY`。各服务地址使用 `http://127.0.0.1` 回环地址，输出路径每次使用新文件。
+
+```powershell
+.\scripts\p0.ps1 ingest .p0-lab/session/media.json .p0-lab/session/capture.json --live
+$env:P0_REPORT_CONSTRAINED = "true" # 可选，给本地报告启用固定解码参数
+.\scripts\p0.ps1 report .p0-lab/session/capture.json .p0-lab/session/report.json --live
+```
+
+开启 `P0_REPORT_CONSTRAINED` 后，报告请求使用 `temperature=0`、`response_format=json_object` 和 `max_tokens=768`。报告文件记录 `promptVersion`、`constrainedDecoding` 和 `requestSettings`，便于用同一设置复跑。
+
+为采集单独建一个本机 MinIO 测试桶。成功后，`capture.json` 顶层的 `uploadedVideo` 记录原片对象，`context.segments[].evidenceFrames` 记录关键帧。核验完毕可用 MinIO 客户端按这些地址删除对象。构建上下文或写入采集结果失败时，采集命令会尝试清理已上传的对象。
+
+盲评和评分会校验 `output.json` 与 `input.json` 原始字节的 SHA-256。修改输入后用新输出路径复跑。续做 E3 时，只修改 `failed` 和 `manualIds`，并使用已有输入指纹的输出。每个 `context.source` 对应一个匿名 `video`，同一视频只能出现在 DEV 或 HOLDOUT 其中一个分区。
+
 ### 常见问题
 
 | 现象 | 处理方式 |

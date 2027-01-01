@@ -127,7 +127,7 @@ public class ApiExceptionHandler {
     // ---- 兜底：真正未知的异常才落到这里，不对外泄漏细节 ----
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Result<Void>> internalError(Exception error) {
-        log.error("unhandled_request_error", error);
+        log.error("unhandled_request_error errorType={}", error.getClass().getSimpleName());
         return build(HttpStatus.INTERNAL_SERVER_ERROR, ErrorCode.INTERNAL_ERROR.code(), "服务暂时不可用");
     }
 

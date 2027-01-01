@@ -56,7 +56,7 @@ public class AliyunAsrUtils {
                 return text.trim();
             } catch (IOException e) {
                 lastError = e;
-                log.warn("asr_attempt_failed attempt={} file={}", attempt + 1, file.getName(), e);
+                log.warn("asr_attempt_failed attempt={} errorType={}", attempt + 1, e.getClass().getSimpleName());
                 if (attempt < MAX_ATTEMPTS - 1) waitBeforeRetry(attempt);
             }
         }

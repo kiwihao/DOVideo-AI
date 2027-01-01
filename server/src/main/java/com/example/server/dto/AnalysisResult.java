@@ -1,6 +1,11 @@
 package com.example.server.dto;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
+
 import java.util.List;
+import java.util.Set;
 
 /**
  * 固定 Agent 产物结构，避免模型只返回一段无法继续处理的自由文本。
@@ -27,6 +32,17 @@ public record AnalysisResult(
             String content,
             String claim
     ) {
+        @JsonCreator(mode = JsonCreator.Mode.PROPERTIES)
+        private static Evidence fromJson(@JsonProperty(value = "timestampMs", required = true) JsonNode timestamp,
+                                         @JsonProperty("source") String source,
+                                         @JsonProperty("content") String content,
+                                         @JsonProperty("claim") String claim) {
+            if (timestamp == null || !timestamp.isIntegralNumber() || !timestamp.canConvertToLong()) {
+                throw new IllegalArgumentException("evidence timestamp must be an integer");
+            }
+            return new Evidence(timestamp.longValue(), source, content, claim);
+        }
+
         public Evidence {
             if (timestampMs < 0) throw new IllegalArgumentException("evidence timestamp cannot be negative");
             source = source == null ? "UNKNOWN" : source.trim();
@@ -48,16 +64,28 @@ public record AnalysisResult(
     }
 
     public String toMarkdown() {
-        StringBuilder result = new StringBuilder("## ").append(title).append("\n\n## 核心结论\n");
-        conclusions.forEach(item -> result.append("- ").append(item).append('\n'));
+        return toMarkdown(title, Set.of(), "", true);
+    }
+
+    String toMarkdown(String displayTitle, Set<Integer> flaggedClaims, String prefix, boolean showEvidence) {
+        StringBuilder result = new StringBuilder("## ").append(displayTitle).append("\n\n## 核心结论\n");
+        for (int i = 0; i < conclusions.size(); i++) {
+            result.append("- ");
+            if (flaggedClaims.contains(i)) result.append(prefix);
+            result.append(conclusions.get(i)).append('\n');
+        }
         result.append("\n## 视频证据\n");
-        evidence.forEach(item -> result.append("- [")
-                .append(formatTime(item.timestampMs()))
-                .append("] ")
-                .append(item.source())
-                .append("：")
-                .append(item.content())
-                .append('\n'));
+        if (showEvidence) {
+            evidence.forEach(item -> result.append("- [")
+                    .append(formatTime(item.timestampMs()))
+                    .append("] ")
+                    .append(item.source())
+                    .append("：")
+                    .append(item.content())
+                    .append('\n'));
+        } else {
+            result.append("本次引文存在待核验项，请直接查看原视频。\n");
+        }
         result.append("\n## 建议\n");
         suggestions.forEach(item -> result.append("- ").append(item).append('\n'));
         // 模式化段落追加在通用结构之后;GENERAL 无 sections,此循环不产生任何输出。

@@ -20,3 +20,7 @@ upload-debug-files/
 study/*.wav
 study/*.mp4
 study/*.png
+
+# Private P0 video, transcripts, prompts and experiment results
+/.p0-lab/
+P0-local/

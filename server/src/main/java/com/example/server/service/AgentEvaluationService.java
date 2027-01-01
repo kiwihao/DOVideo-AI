@@ -31,6 +31,7 @@ public class AgentEvaluationService {
         AnalysisMode resolvedMode = mode == null ? AnalysisMode.GENERAL : mode;
         VideoContext context = checkpointService.loadContext(mediaId);
         AgentState state = checkpointService.loadResult(mediaId, goal, resolvedMode);
+        boolean completed = state != null && state.result() != null;
         if (state == null) state = checkpointService.loadCriticState(mediaId, goal, resolvedMode);
 
         List<AgentFeedback> feedback = checkpointService.loadFeedback(mediaId).stream()
@@ -41,6 +42,11 @@ public class AgentEvaluationService {
         Map<String, Object> metrics = new LinkedHashMap<>(evaluate(context, state));
         metrics.put("userAcceptanceRate", userAcceptanceRate(feedback));
         metrics.put("feedbackSamples", feedback.size());
+        metrics.put("taskCompleted", completed);
+        metrics.put("qualityChecked", state != null && state.critique() != null);
+        if (state != null && !state.decisions().isEmpty()) {
+            metrics.put("stopReason", state.decisions().getLast().stopReason());
+        }
         return metrics;
     }
 

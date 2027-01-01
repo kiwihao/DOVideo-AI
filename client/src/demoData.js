@@ -24,6 +24,7 @@ export const DEMO_TRACE = {
 export const DEMO_EVALUATION = {
   structuredValid: true,
   evidenceSupportRate: 0.92,
+  claimEvidenceSupportRate: 0.9,
   criticPassed: true
 }
 
